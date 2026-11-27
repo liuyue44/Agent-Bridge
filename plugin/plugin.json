@@ -1,0 +1,12 @@
+{
+  "name": "antigravity-agent-bridge",
+  "displayName": "Antigravity Agent Bridge",
+  "version": "0.1.0",
+  "description": "Coordinate Codex, OMP, and Pi sessions from Antigravity with a live right-side collaboration board, multi-session concurrency, model selection, and zero-polling async wakeups.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Open the Agent Bridge board and list active Codex, OMP, and Pi sessions",
+    "Dispatch a read-only code review to Codex and wait asynchronously for its summary",
+    "List available local models across Codex, OMP, and Pi"
+  ]
+}

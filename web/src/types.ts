@@ -1,0 +1,134 @@
+export type AgentKind = "codex" | "omp" | "pi";
+export type SessionMode = "managed" | "hot" | "history";
+export type TaskStatus = "queued" | "running" | "completed" | "failed" | "aborted";
+
+export interface ResourcePolicy {
+  softWarnMb: number;
+  hardLimitMb: number;
+}
+
+export interface SubagentInfo {
+  id: string;
+  parentId: string;
+  role?: string;
+  title?: string;
+  status: TaskStatus;
+  updatedAt?: string;
+}
+
+export interface SessionInfo {
+  key: string;
+  agent: AgentKind;
+  sessionId: string;
+  alias?: string;
+  title?: string;
+  mode: SessionMode;
+  status: TaskStatus;
+  cwd?: string;
+  model?: string;
+  thinking?: string;
+  sessionFile?: string;
+  source?: string;
+  activeTaskId?: string;
+  lastActivity?: string;
+  startedAt?: string;
+  memoryMb?: number;
+  peakMemoryMb?: number;
+  memoryLimitMb?: number;
+  activeProcs?: number;
+  subagents?: SubagentInfo[];
+  updatedAt: string;
+}
+
+export interface TaskRecord {
+  id: string;
+  agent: AgentKind;
+  sessionKey: string;
+  sessionId: string;
+  alias?: string;
+  mode: SessionMode;
+  prompt: string;
+  model?: string;
+  reasoning?: string;
+  sandbox?: string;
+  cwd?: string;
+  status: TaskStatus;
+  result?: string;
+  generatedImages?: string[];
+  error?: string;
+  createdAt: string;
+  updatedAt: string;
+  finishedAt?: string;
+}
+
+export interface ModelInfo {
+  agent: AgentKind;
+  provider?: string;
+  id: string;
+  selector: string;
+  displayName?: string;
+  contextWindow?: number;
+  reasoningLevels?: string[];
+  defaultReasoning?: string;
+  isDefault?: boolean;
+}
+
+export interface BridgeEvent {
+  seq: number;
+  timestamp: string;
+  kind:
+    | "session_update"
+    | "task_started"
+    | "delta"
+    | "thinking"
+    | "tool_start"
+    | "tool_end"
+    | "message"
+    | "task_done"
+    | "task_error"
+    | "status";
+  agent: AgentKind;
+  sessionKey?: string;
+  sessionId?: string;
+  taskId?: string;
+  role?: string;
+  text?: string;
+  toolName?: string;
+  toolCallId?: string;
+  images?: string[];
+  isError?: boolean;
+}
+
+export interface AgentHealth {
+  agent: AgentKind;
+  displayName: string;
+  available: boolean;
+  version?: string;
+  path?: string;
+  error?: string;
+}
+
+export interface ExtStatus {
+  agent: AgentKind;
+  installed: boolean;
+  path: string;
+}
+
+export interface HistoryMessage {
+  role: "user" | "assistant" | "thinking" | "tool";
+  text: string;
+  toolName?: string;
+  timestamp?: string;
+}
+
+export interface SnapshotPayload {
+  focusSessionKey?: string;
+  seq?: number;
+  stateVersion?: number;
+  sessions?: SessionInfo[];
+  tasks?: TaskRecord[];
+  policy?: ResourcePolicy;
+  models?: Partial<Record<AgentKind, ModelInfo[]>>;
+  health?: AgentHealth[];
+  extensions?: ExtStatus[];
+}

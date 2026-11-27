@@ -1,0 +1,394 @@
+package codex
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"strings"
+	"sync"
+
+	"github.com/antigravity/agent-bridge/internal/core"
+	"github.com/antigravity/agent-bridge/internal/proclimit"
+)
+
+type Adapter struct {
+	models   modelCache
+	rollouts rolloutCache
+	health   core.HealthCache
+
+	mu     sync.Mutex
+	active map[string]context.CancelFunc // sessionID -> cancel active turn
+	guards map[string]*proclimit.Guard   // sessionID -> per-session Job Object
+}
+
+var (
+	_ core.Adapter         = (*Adapter)(nil)
+	_ core.MetricsProvider = (*Adapter)(nil)
+)
+
+func New() *Adapter {
+	return &Adapter{
+		active: make(map[string]context.CancelFunc),
+		guards: make(map[string]*proclimit.Guard),
+	}
+}
+
+func (a *Adapter) Kind() core.AgentKind { return core.AgentCodex }
+func (a *Adapter) DisplayName() string  { return "Codex" }
+
+func (a *Adapter) CheckHealth(ctx context.Context) (string, string, error) {
+	return a.health.Check(ctx, probeHealth)
+}
+
+func probeHealth(ctx context.Context) (string, string, error) {
+	bin, ver, err := ResolveBinary()
+	if err != nil {
+		return "", "", err
+	}
+	if ver == "" {
+		out, runErr := exec.CommandContext(ctx, bin, "--version").Output()
+		if runErr == nil {
+			ver = strings.TrimSpace(string(out))
+		}
+	}
+	return ver, bin, nil
+}
+
+func (a *Adapter) Dispatch(ctx context.Context, req core.DispatchRequest, emit core.EmitFunc) (string, string, error) {
+	bin, _, err := ResolveBinary()
+	if err != nil {
+		return "", "", err
+	}
+	if req.AttachHot && req.SessionID != "" {
+		return a.dispatchHotQueue(ctx, bin, req, emit)
+	}
+	if req.Worktree {
+		beforeImgs := snapshotGeneratedImages(CodexHome(), req.SessionID)
+		sid, text, execErr := a.dispatchManagedExec(ctx, bin, req, emit)
+		if execErr != nil && req.SessionID != "" && strings.Contains(execErr.Error(), "is archived") {
+			if unarchErr := exec.CommandContext(ctx, bin, "unarchive", req.SessionID).Run(); unarchErr == nil {
+				sid, text, execErr = a.dispatchManagedExec(ctx, bin, req, emit)
+			}
+		}
+		if collected := collectGeneratedImages(CodexHome(), sid, beforeImgs, nil, req.OutputFile, req.OutputDir, req.Cwd); len(collected) > 0 && emit != nil {
+			emit(core.Event{Kind: core.EventSessionUpdate, SessionID: sid, Images: collected})
+		}
+		return sid, text, execErr
+	}
+	return a.dispatchManagedAppServer(ctx, bin, req, emit)
+}
+
+func (a *Adapter) dispatchHotQueue(ctx context.Context, bin string, req core.DispatchRequest, emit core.EmitFunc) (string, string, error) {
+	rolloutPath, err := FindRolloutFile(req.SessionID)
+	if err != nil {
+		return req.SessionID, "", err
+	}
+	// If the existing rollout was compressed to .jsonl.zst, resume it cleanly via plain path after queueing.
+	watchPath := strings.TrimSuffix(rolloutPath, ".zst")
+	var startOffset int64
+	if info, statErr := os.Stat(watchPath); statErr == nil {
+		startOffset = info.Size()
+	}
+
+	args := []string{"queue", "--thread", req.SessionID, "--message", req.Prompt}
+	if req.Resume {
+		args = append(args, "--resume")
+	}
+	if req.Cwd != "" {
+		args = append(args, "-C", req.Cwd)
+	}
+
+	var stderr bytes.Buffer
+	cmd := exec.CommandContext(ctx, bin, args...)
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		msg := strings.TrimSpace(stderr.String())
+		if msg == "" {
+			msg = err.Error()
+		}
+		return req.SessionID, "", fmt.Errorf("codex queue failed: %s", msg)
+	}
+
+	runCtx, cancel := context.WithCancel(ctx)
+	a.track(req.SessionID, cancel)
+	defer a.untrack(req.SessionID, cancel)
+
+	text, err := WatchRolloutTurn(runCtx, watchPath, startOffset, req.SessionID, emit)
+	return req.SessionID, text, err
+}
+
+func (a *Adapter) dispatchManagedExec(ctx context.Context, bin string, req core.DispatchRequest, emit core.EmitFunc) (string, string, error) {
+	args := []string{"-a", "never"}
+	isResume := req.SessionID != ""
+
+	if isResume {
+		args = append(args, "exec", "resume", "--json", "--skip-git-repo-check")
+		if req.Model != "" {
+			args = append(args, "-m", req.Model)
+		}
+		if req.ReasoningEffort != "" {
+			args = append(args, "-c", fmt.Sprintf(`model_reasoning_effort="%s"`, req.ReasoningEffort))
+		}
+		for _, img := range req.Images {
+			args = append(args, "-i", img)
+		}
+		args = append(args, req.SessionID, "-")
+	} else {
+		args = append(args, "exec", "--json", "--skip-git-repo-check")
+		if req.Model != "" {
+			args = append(args, "-m", req.Model)
+		}
+		if req.ReasoningEffort != "" {
+			args = append(args, "-c", fmt.Sprintf(`model_reasoning_effort="%s"`, req.ReasoningEffort))
+		}
+		sandbox := req.Sandbox
+		if sandbox == "" {
+			sandbox = "read-only"
+		}
+		args = append(args, "-s", sandbox)
+		if req.Cwd != "" {
+			args = append(args, "-C", req.Cwd)
+		}
+		for _, dir := range req.AddDirs {
+			args = append(args, "--add-dir", dir)
+		}
+		for _, img := range req.Images {
+			args = append(args, "-i", img)
+		}
+		if req.Worktree {
+			args = append(args, "--worktree")
+		}
+		args = append(args, "-")
+	}
+
+	runCtx, cancel := context.WithCancel(ctx)
+	trackKey := req.SessionID
+	if trackKey == "" {
+		trackKey = req.TaskID
+	}
+	a.track(trackKey, cancel)
+	defer a.untrack(trackKey, cancel)
+
+	cmd := exec.CommandContext(runCtx, bin, args...)
+	if isResume && req.Cwd != "" {
+		cmd.Dir = req.Cwd
+	}
+	cmd.Stdin = strings.NewReader(req.Prompt)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return req.SessionID, "", err
+	}
+	if err := cmd.Start(); err != nil {
+		return req.SessionID, "", err
+	}
+	guard, _ := proclimit.NewGuard(req.MemoryLimitMB)
+	if guard != nil && cmd.Process != nil {
+		_ = guard.Attach(cmd.Process.Pid)
+		a.trackGuard(trackKey, guard)
+		defer func() {
+			a.untrackGuard(trackKey)
+			_ = guard.Close()
+		}()
+	}
+
+	sessID := req.SessionID
+	var lastMsg string
+	var streamErr error
+
+	scanner := bufio.NewScanner(stdout)
+	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+	for scanner.Scan() {
+		line := bytes.TrimSpace(scanner.Bytes())
+		if len(line) == 0 {
+			continue
+		}
+		newSess, msg, parseErr := parseExecEventLine(line, sessID, emit)
+		if newSess != "" && newSess != sessID {
+			a.untrack(trackKey, cancel)
+			a.untrackGuard(trackKey)
+			sessID = newSess
+			trackKey = sessID
+			a.track(trackKey, cancel)
+			if guard != nil {
+				a.trackGuard(trackKey, guard)
+			}
+		}
+		if msg != "" {
+			lastMsg = msg
+		}
+		if parseErr != nil {
+			streamErr = parseErr
+		}
+	}
+	waitErr := cmd.Wait()
+	if streamErr != nil {
+		return sessID, lastMsg, streamErr
+	}
+	if waitErr != nil {
+		errTxt := strings.TrimSpace(stderr.String())
+		if errTxt == "" {
+			errTxt = waitErr.Error()
+		}
+		return sessID, lastMsg, errors.New(errTxt)
+	}
+	return sessID, lastMsg, nil
+}
+
+func parseExecEventLine(line []byte, curSessionID string, emit core.EmitFunc) (string, string, error) {
+	var raw struct {
+		Type      string `json:"type"`
+		ThreadID  string `json:"thread_id"`
+		SessionID string `json:"session_id"`
+		Message   string `json:"message"`
+		Error     *struct {
+			Message string `json:"message"`
+		} `json:"error"`
+		Item *struct {
+			ID      string `json:"id"`
+			Type    string `json:"type"`
+			Text    string `json:"text"`
+			Command string `json:"command"`
+			Tool    string `json:"tool"`
+			Status  string `json:"status"`
+		} `json:"item"`
+	}
+	if json.Unmarshal(line, &raw) != nil {
+		return curSessionID, "", nil
+	}
+
+	sessID := firstNonEmpty(raw.ThreadID, raw.SessionID, curSessionID)
+	switch raw.Type {
+	case "thread.started":
+		if emit != nil && sessID != "" {
+			emit(core.Event{Kind: core.EventSessionUpdate, SessionID: sessID})
+		}
+	case "item.started":
+		if raw.Item != nil && emit != nil {
+			switch raw.Item.Type {
+			case "command_execution", "mcp_tool_call", "web_search":
+				name := firstNonEmpty(raw.Item.Tool, raw.Item.Type)
+				emit(core.Event{Kind: core.EventToolStart, SessionID: sessID, ToolName: name, ToolCallID: raw.Item.ID, Text: raw.Item.Command})
+			}
+		}
+	case "item.completed":
+		if raw.Item != nil {
+			switch raw.Item.Type {
+			case "agent_message":
+				if raw.Item.Text != "" {
+					if emit != nil {
+						emit(core.Event{Kind: core.EventMessage, SessionID: sessID, Role: "assistant", Text: raw.Item.Text})
+					}
+					return sessID, raw.Item.Text, nil
+				}
+			case "reasoning":
+				if raw.Item.Text != "" && emit != nil {
+					emit(core.Event{Kind: core.EventThinking, SessionID: sessID, Text: raw.Item.Text})
+				}
+			case "command_execution", "mcp_tool_call", "web_search":
+				if emit != nil {
+					name := firstNonEmpty(raw.Item.Tool, raw.Item.Type)
+					emit(core.Event{
+						Kind:       core.EventToolEnd,
+						SessionID:  sessID,
+						ToolName:   name,
+						ToolCallID: raw.Item.ID,
+						IsError:    raw.Item.Status == "failed",
+					})
+				}
+			}
+		}
+	case "turn.failed", "error":
+		errMsg := raw.Message
+		if errMsg == "" && raw.Error != nil {
+			errMsg = raw.Error.Message
+		}
+		if errMsg == "" {
+			errMsg = raw.Type
+		}
+		return sessID, "", errors.New(errMsg)
+	}
+	return sessID, "", nil
+}
+
+func (a *Adapter) Control(_ context.Context, sessionID string, act core.ControlAction) error {
+	if act.Action == "abort" {
+		a.mu.Lock()
+		cancel := a.active[sessionID]
+		guard := a.guards[sessionID]
+		a.mu.Unlock()
+		if guard != nil {
+			_ = guard.Close()
+		}
+		if cancel != nil {
+			cancel()
+		}
+		return nil
+	}
+	return fmt.Errorf("codex control action %q is not supported mid-turn", act.Action)
+}
+
+func (a *Adapter) SessionMetrics() map[string]core.SessionMetrics {
+	a.mu.Lock()
+	guards := make(map[string]*proclimit.Guard, len(a.guards))
+	for k, g := range a.guards {
+		guards[k] = g
+	}
+	a.mu.Unlock()
+	out := make(map[string]core.SessionMetrics, len(guards))
+	for k, g := range guards {
+		st := g.Stats()
+		out[k] = core.SessionMetrics{
+			MemoryMB:     st.MemoryMB,
+			PeakMemoryMB: st.PeakMemoryMB,
+			LimitMB:      st.LimitMB,
+			ActiveProcs:  st.ActiveProcs,
+		}
+	}
+	return out
+}
+
+func (a *Adapter) Close() error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for k, g := range a.guards {
+		_ = g.Close()
+		delete(a.guards, k)
+	}
+	for k, cancel := range a.active {
+		cancel()
+		delete(a.active, k)
+	}
+	return nil
+}
+
+func (a *Adapter) trackGuard(key string, g *proclimit.Guard) {
+	a.mu.Lock()
+	a.guards[key] = g
+	a.mu.Unlock()
+}
+
+func (a *Adapter) untrackGuard(key string) {
+	a.mu.Lock()
+	delete(a.guards, key)
+	a.mu.Unlock()
+}
+
+func (a *Adapter) track(key string, cancel context.CancelFunc) {
+	a.mu.Lock()
+	a.active[key] = cancel
+	a.mu.Unlock()
+}
+
+func (a *Adapter) untrack(key string, _ context.CancelFunc) {
+	a.mu.Lock()
+	delete(a.active, key)
+	a.mu.Unlock()
+}

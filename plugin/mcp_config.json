@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "bridge": {
+      "command": "bin/agent-bridge.exe",
+      "args": [
+        "serve-mcp",
+        "--data-dir=${PLUGIN_DATA}"
+      ]
+    }
+  }
+}

@@ -1,0 +1,612 @@
+package mcp
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/antigravity/agent-bridge/internal/clipboard"
+	"github.com/antigravity/agent-bridge/internal/core"
+	"github.com/antigravity/agent-bridge/internal/extmgr"
+)
+
+func metaAuxPane(includeGlobal bool) map[string]any {
+	eps := []map[string]any{
+		{"type": "aux_pane", "title": "Agent Bridge"},
+	}
+	if includeGlobal {
+		eps = append(eps, map[string]any{"type": "global", "title": "Agent Bridge"})
+	}
+	return map[string]any{
+		"ui": map[string]any{
+			"resourceUri": AppResourceURI,
+		},
+		"com.google.antigravity/ui": map[string]any{
+			"entrypoints": eps,
+		},
+	}
+}
+
+func metaAppOnly() map[string]any {
+	return map[string]any{
+		"ui": map[string]any{
+			"visibility": []string{"app"},
+		},
+	}
+}
+
+type AgentHealth struct {
+	Agent       core.AgentKind `json:"agent"`
+	DisplayName string         `json:"displayName"`
+	Available   bool           `json:"available"`
+	Version     string         `json:"version,omitempty"`
+	Path        string         `json:"path,omitempty"`
+	Error       string         `json:"error,omitempty"`
+}
+
+type boardCatalog struct {
+	health  []AgentHealth
+	models  map[core.AgentKind][]core.ModelInfo
+	expires time.Time
+}
+
+const boardWarmupTimeout = 10 * time.Second
+
+func RegisterBridgeTools(s *Server, hub *core.Hub) {
+	exePath, _ := os.Executable()
+	var catalog atomic.Pointer[boardCatalog]
+	var catalogMu sync.Mutex
+	var refreshingSessions atomic.Bool
+
+	loadCatalog := func(ctx context.Context, refresh bool) *boardCatalog {
+		catalogMu.Lock()
+		defer catalogMu.Unlock()
+		if cached := catalog.Load(); !refresh && cached != nil && time.Now().Before(cached.expires) {
+			return cached
+		}
+
+		adapters := hub.Registry.All()
+		current := &boardCatalog{
+			health:  make([]AgentHealth, len(adapters)),
+			expires: time.Now().Add(5 * time.Minute),
+		}
+		var wg sync.WaitGroup
+		for i, ad := range adapters {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				v, p, err := ad.CheckHealth(ctx)
+				item := AgentHealth{
+					Agent:       ad.Kind(),
+					DisplayName: ad.DisplayName(),
+					Available:   err == nil,
+					Version:     v,
+					Path:        p,
+				}
+				if err != nil {
+					item.Error = err.Error()
+				}
+				current.health[i] = item
+			}()
+		}
+		current.models = hub.ListModels(ctx, "", refresh)
+		wg.Wait()
+		if ctx.Err() == nil {
+			catalog.Store(current)
+		}
+		return current
+	}
+
+	refreshSessions := func() {
+		if !refreshingSessions.CompareAndSwap(false, true) {
+			return
+		}
+		go func() {
+			defer refreshingSessions.Store(false)
+			ctx, cancel := context.WithTimeout(context.Background(), boardWarmupTimeout)
+			defer cancel()
+			hub.RefreshSessions(ctx, "", 60)
+		}()
+	}
+	go func() {
+		refreshSessions()
+		ctx, cancel := context.WithTimeout(context.Background(), boardWarmupTimeout)
+		defer cancel()
+		loadCatalog(ctx, false)
+	}()
+
+	snapshot := func(focusKey core.SessionKey, current *boardCatalog, includeModels bool) map[string]any {
+		seq := hub.Store.LatestSeq()
+		stateVer, sessions, tasks := hub.Store.StateSince(0, 60)
+		snap := map[string]any{
+			"focusSessionKey": focusKey,
+			"seq":             seq,
+			"stateVersion":    stateVer,
+			"sessions":        hub.AttachLiveMetrics(sessions),
+			"tasks":           tasks,
+			"policy":          hub.Store.Policy(),
+			"extensions":      extmgr.ListStatuses(),
+			"exePath":         exePath,
+		}
+		if current != nil {
+			snap["health"] = current.health
+			if includeModels && time.Now().Before(current.expires) {
+				snap["models"] = current.models
+			}
+		}
+		return snap
+	}
+
+	buildSnapshot := func(ctx context.Context, focusKey core.SessionKey, includeModels bool) map[string]any {
+		if !includeModels {
+			current := snapshot(focusKey, catalog.Load(), false)
+			refreshSessions()
+			return current
+		}
+		hub.RefreshSessions(ctx, "", 60)
+		return snapshot(focusKey, loadCatalog(ctx, false), true)
+	}
+
+	// --- Model-visible tools (6 concise, deep tools) ---
+
+	s.AddTool(&ToolDef{
+		Name:        "agent_dispatch",
+		Title:       "Dispatch External Agent Task",
+		Description: "Dispatch a task asynchronously to Codex, OMP, or Pi (supports new managed sessions, resuming historical sessions, hot-attaching active sessions, and running multiple concurrent sessions per agent). Follow up with agent_open_board to focus the right-side board.",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"agent":            map[string]any{"type": "string", "enum": []string{"codex", "omp", "pi"}},
+				"prompt":           map[string]any{"type": "string", "description": "Task instructions for the target agent."},
+				"session_id":       map[string]any{"type": "string", "description": "Optional existing session/thread ID to continue or hot-attach."},
+				"alias":            map[string]any{"type": "string", "description": "Optional short label to identify concurrent sessions of the same agent (e.g. codex-backend)."},
+				"attach_hot":       map[string]any{"type": "boolean", "description": "Hot-attach to an already open Codex Desktop/TUI or Pi/OMP live extension session."},
+				"resume":           map[string]any{"type": "boolean", "description": "Resume an existing/unloaded thread when attaching or continuing."},
+				"deliver_as":       map[string]any{"type": "string", "enum": []string{"", "steer", "followUp"}},
+				"cwd":              map[string]any{"type": "string", "description": "Working directory for the external agent."},
+				"model":            map[string]any{"type": "string", "description": "Optional model override (call agent_list_models to inspect available models)."},
+				"reasoning_effort": map[string]any{"type": "string", "description": "Optional reasoning/thinking level (e.g. low, medium, high, xhigh, max)."},
+				"sandbox":          map[string]any{"type": "string", "enum": []string{"read-only", "workspace-write", "danger-full-access"}, "description": "Permission boundary chosen by the coordinator Gemini (defaults to read-only)."},
+				"tools":            map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+				"images":           map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional reference image paths for Codex vision or image editing."},
+				"add_dirs":         map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+				"output_dir":       map[string]any{"type": "string", "description": "Optional target directory to copy newly generated images into (defaults to <cwd>/generated_images when omitted)."},
+				"output_file":      map[string]any{"type": "string", "description": "Optional target file path for a single newly generated image."},
+				"worktree":         map[string]any{"type": "boolean"},
+				"memory_limit_mb":  map[string]any{"type": "integer", "description": "Optional per-session Windows Job Object memory cap in MB (0 uses global policy)."},
+			},
+			"required": []string{"agent", "prompt"},
+		},
+		Handler: func(ctx context.Context, raw json.RawMessage) (*ToolResult, error) {
+			var in struct {
+				Agent           core.AgentKind `json:"agent"`
+				Prompt          string         `json:"prompt"`
+				SessionID       string         `json:"session_id"`
+				Alias           string         `json:"alias"`
+				AttachHot       bool           `json:"attach_hot"`
+				Resume          bool           `json:"resume"`
+				DeliverAs       string         `json:"deliver_as"`
+				Cwd             string         `json:"cwd"`
+				Model           string         `json:"model"`
+				ReasoningEffort string         `json:"reasoning_effort"`
+				Sandbox         string         `json:"sandbox"`
+				Tools           []string       `json:"tools"`
+				Images          []string       `json:"images"`
+				AddDirs         []string       `json:"add_dirs"`
+				OutputDir       string         `json:"output_dir"`
+				OutputFile      string         `json:"output_file"`
+				Worktree        bool           `json:"worktree"`
+				MemoryLimitMB   int            `json:"memory_limit_mb"`
+			}
+			if err := json.Unmarshal(raw, &in); err != nil {
+				return nil, err
+			}
+			task, err := hub.DispatchAsync(core.DispatchRequest{
+				Agent:           in.Agent,
+				SessionID:       in.SessionID,
+				Alias:           in.Alias,
+				AttachHot:       in.AttachHot,
+				Resume:          in.Resume,
+				DeliverAs:       in.DeliverAs,
+				Prompt:          in.Prompt,
+				Cwd:             in.Cwd,
+				Model:           in.Model,
+				ReasoningEffort: in.ReasoningEffort,
+				Sandbox:         in.Sandbox,
+				Tools:           in.Tools,
+				Images:          in.Images,
+				AddDirs:         in.AddDirs,
+				OutputDir:       in.OutputDir,
+				OutputFile:      in.OutputFile,
+				Worktree:        in.Worktree,
+				MemoryLimitMB:   in.MemoryLimitMB,
+			})
+			if err != nil {
+				return nil, err
+			}
+			waitCmd := fmt.Sprintf(`"%s" wait %s`, exePath, task.ID)
+			snap := buildSnapshot(ctx, task.SessionKey, false)
+			snap["dispatchedTask"] = task
+			snap["waitCommand"] = waitCmd
+			summary := fmt.Sprintf(
+				"Dispatched %s task %s (sessionKey=%s, mode=%s).\nTo wait asynchronously without polling, run in background:\n%s",
+				task.Agent, task.ID, task.SessionKey, task.Mode, waitCmd,
+			)
+			return TextResult(summary, snap), nil
+		},
+	})
+
+	s.AddTool(&ToolDef{
+		Name:        "agent_open_board",
+		Title:       "Agent Bridge",
+		Description: "Open or refresh the Antigravity Agent Bridge side pane / full-page dashboard.",
+		Meta:        metaAuxPane(true),
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"session_key": map[string]any{"type": "string", "description": "Optional sessionKey to focus (e.g. codex:<uuid>)."},
+			},
+		},
+		Handler: func(_ context.Context, raw json.RawMessage) (*ToolResult, error) {
+			var in struct {
+				SessionKey core.SessionKey `json:"session_key"`
+			}
+			_ = json.Unmarshal(raw, &in)
+			snap := snapshot(in.SessionKey, catalog.Load(), true)
+			refreshSessions()
+			return TextResult("Agent Bridge board opened.", snap), nil
+		},
+	})
+
+	s.AddTool(&ToolDef{
+		Name:        "agent_list_sessions",
+		Title:       "List External Agent Sessions",
+		Description: "List live managed, hot-attached, and historical sessions across Codex, OMP, and Pi.",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"agent": map[string]any{"type": "string", "enum": []string{"", "codex", "omp", "pi"}},
+				"limit": map[string]any{"type": "integer"},
+			},
+		},
+		Handler: func(ctx context.Context, raw json.RawMessage) (*ToolResult, error) {
+			var in struct {
+				Agent core.AgentKind `json:"agent"`
+				Limit int            `json:"limit"`
+			}
+			_ = json.Unmarshal(raw, &in)
+			list := hub.RefreshSessions(ctx, in.Agent, in.Limit)
+			b, _ := json.MarshalIndent(list, "", "  ")
+			return TextResult(string(b), map[string]any{"sessions": list}), nil
+		},
+	})
+
+	s.AddTool(&ToolDef{
+		Name:        "agent_list_models",
+		Title:       "List External Agent Models",
+		Description: "List available models and supported reasoning/thinking levels discovered locally for Codex, OMP, and Pi.",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"agent":   map[string]any{"type": "string", "enum": []string{"", "codex", "omp", "pi"}},
+				"refresh": map[string]any{"type": "boolean"},
+			},
+		},
+		Handler: func(ctx context.Context, raw json.RawMessage) (*ToolResult, error) {
+			var in struct {
+				Agent   core.AgentKind `json:"agent"`
+				Refresh bool           `json:"refresh"`
+			}
+			_ = json.Unmarshal(raw, &in)
+			models := hub.ListModels(ctx, in.Agent, in.Refresh)
+			b, _ := json.MarshalIndent(models, "", "  ")
+			return TextResult(string(b), map[string]any{"models": models}), nil
+		},
+	})
+
+	s.AddTool(&ToolDef{
+		Name:        "agent_get_task",
+		Title:       "Get External Agent Task",
+		Description: "Inspect a task's status and result by task_id, or list recent tasks when omitted.",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"task_id": map[string]any{"type": "string"},
+				"limit":   map[string]any{"type": "integer"},
+			},
+		},
+		Handler: func(_ context.Context, raw json.RawMessage) (*ToolResult, error) {
+			var in struct {
+				TaskID string `json:"task_id"`
+				Limit  int    `json:"limit"`
+			}
+			_ = json.Unmarshal(raw, &in)
+			if in.TaskID != "" {
+				t, ok := hub.Store.GetTask(in.TaskID)
+				if !ok {
+					return nil, fmt.Errorf("task not found: %s", in.TaskID)
+				}
+				b, _ := json.MarshalIndent(t, "", "  ")
+				return TextResult(string(b), map[string]any{"task": t}), nil
+			}
+			if in.Limit <= 0 {
+				in.Limit = 20
+			}
+			tasks := hub.Store.ListTasks(in.Limit)
+			b, _ := json.MarshalIndent(tasks, "", "  ")
+			return TextResult(string(b), map[string]any{"tasks": tasks}), nil
+		},
+	})
+
+	s.AddTool(&ToolDef{
+		Name:        "agent_control",
+		Title:       "Control External Agent Session",
+		Description: "Abort, steer, follow_up, switch model, or close a running/managed session.",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"action":     map[string]any{"type": "string", "enum": []string{"abort", "steer", "follow_up", "set_model", "close"}},
+				"task_id":    map[string]any{"type": "string"},
+				"agent":      map[string]any{"type": "string", "enum": []string{"codex", "omp", "pi"}},
+				"session_id": map[string]any{"type": "string"},
+				"message":    map[string]any{"type": "string"},
+				"model":      map[string]any{"type": "string"},
+				"reasoning":  map[string]any{"type": "string"},
+			},
+			"required": []string{"action"},
+		},
+		Handler: func(ctx context.Context, raw json.RawMessage) (*ToolResult, error) {
+			var in struct {
+				Action    string         `json:"action"`
+				TaskID    string         `json:"task_id"`
+				Agent     core.AgentKind `json:"agent"`
+				SessionID string         `json:"session_id"`
+				Message   string         `json:"message"`
+				Model     string         `json:"model"`
+				Reasoning string         `json:"reasoning"`
+			}
+			if err := json.Unmarshal(raw, &in); err != nil {
+				return nil, err
+			}
+			if in.Action == "abort" && in.TaskID != "" {
+				if err := hub.AbortTask(in.TaskID); err != nil {
+					return nil, err
+				}
+				return TextResult("Aborted task "+in.TaskID, map[string]any{"ok": true}), nil
+			}
+			if err := hub.ControlSession(ctx, in.Agent, in.SessionID, core.ControlAction{
+				Action:    in.Action,
+				Message:   in.Message,
+				Model:     in.Model,
+				Reasoning: in.Reasoning,
+			}); err != nil {
+				return nil, err
+			}
+			return TextResult("Control action applied: "+in.Action, map[string]any{"ok": true}), nil
+		},
+	})
+
+	// --- App-only tools (hidden from model, zero context token cost) ---
+
+	s.AddTool(&ToolDef{
+		Name:        "app_snapshot",
+		Description: "Fetch full board snapshot for UI.",
+		Meta:        metaAppOnly(),
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"include_models": map[string]any{"type": "boolean"},
+			},
+		},
+		Handler: func(ctx context.Context, raw json.RawMessage) (*ToolResult, error) {
+			var in struct {
+				IncludeModels bool `json:"include_models"`
+			}
+			_ = json.Unmarshal(raw, &in)
+			return TextResult("ok", buildSnapshot(ctx, "", in.IncludeModels)), nil
+		},
+	})
+
+	s.AddTool(&ToolDef{
+		Name:        "app_wait_events",
+		Description: "Long-poll incremental board events via Go channels (no polling loop, no local TCP port).",
+		Meta:        metaAppOnly(),
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"cursor":        map[string]any{"type": "integer"},
+				"state_version": map[string]any{"type": "integer"},
+				"session_key":   map[string]any{"type": "string"},
+				"timeout_ms":    map[string]any{"type": "integer"},
+			},
+		},
+		Handler: func(ctx context.Context, raw json.RawMessage) (*ToolResult, error) {
+			var in struct {
+				Cursor       int64           `json:"cursor"`
+				StateVersion uint64          `json:"state_version"`
+				SessionKey   core.SessionKey `json:"session_key"`
+				TimeoutMs    int             `json:"timeout_ms"`
+			}
+			_ = json.Unmarshal(raw, &in)
+			if in.TimeoutMs <= 0 || in.TimeoutMs > 25000 {
+				in.TimeoutMs = 15000
+			}
+			waitCtx, cancel := context.WithTimeout(ctx, time.Duration(in.TimeoutMs)*time.Millisecond)
+			defer cancel()
+
+			events, latest := hub.Store.WaitUpdates(waitCtx, in.Cursor, in.SessionKey, 200, in.StateVersion)
+			nextVer, sessions, tasks := hub.Store.StateSince(in.StateVersion, 60)
+			out := map[string]any{
+				"cursor":       latest,
+				"stateVersion": nextVer,
+				"events":       events,
+			}
+			if sessions != nil {
+				out["sessions"] = hub.AttachLiveMetrics(sessions)
+				out["policy"] = hub.Store.Policy()
+			}
+			if tasks != nil {
+				out["tasks"] = tasks
+			}
+			return TextResult("ok", out), nil
+		},
+	})
+
+	s.AddTool(&ToolDef{
+		Name:        "app_dispatch",
+		Description: "Dispatch or intervene directly from the board UI.",
+		Meta:        metaAppOnly(),
+		InputSchema: map[string]any{"type": "object"},
+		Handler: func(_ context.Context, raw json.RawMessage) (*ToolResult, error) {
+			var req core.DispatchRequest
+			if err := json.Unmarshal(raw, &req); err != nil {
+				return nil, err
+			}
+			task, err := hub.DispatchAsync(req)
+			if err != nil {
+				return nil, err
+			}
+			return TextResult("ok", map[string]any{"task": task}), nil
+		},
+	})
+
+	s.AddTool(&ToolDef{
+		Name:        "app_control",
+		Description: "Control or rename a session, abort all tasks, or update per-session memory policy from the board UI.",
+		Meta:        metaAppOnly(),
+		InputSchema: map[string]any{"type": "object"},
+		Handler: func(ctx context.Context, raw json.RawMessage) (*ToolResult, error) {
+			var in struct {
+				Action      string         `json:"action"`
+				TaskID      string         `json:"taskId"`
+				Agent       core.AgentKind `json:"agent"`
+				SessionID   string         `json:"sessionId"`
+				Alias       string         `json:"alias"`
+				Message     string         `json:"message"`
+				Model       string         `json:"model"`
+				Reasoning   string         `json:"reasoning"`
+				SoftWarnMB  int            `json:"softWarnMb"`
+				HardLimitMB int            `json:"hardLimitMb"`
+			}
+			if err := json.Unmarshal(raw, &in); err != nil {
+				return nil, err
+			}
+			if in.Action == "copy" {
+				if err := clipboard.WriteText(in.Message); err != nil {
+					return nil, err
+				}
+				return TextResult("ok", map[string]any{"ok": true}), nil
+			}
+			if in.Action == "abort_all" {
+				n := hub.AbortAll()
+				return TextResult("ok", map[string]any{"aborted": n}), nil
+			}
+			if in.Action == "set_policy" {
+				pol := hub.Store.SetPolicy(core.ResourcePolicy{
+					SoftWarnMB:  in.SoftWarnMB,
+					HardLimitMB: in.HardLimitMB,
+				})
+				return TextResult("ok", map[string]any{"policy": pol}), nil
+			}
+			if in.Action == "rename" && in.Agent != "" && in.SessionID != "" {
+				s := hub.Store.UpsertSession(core.SessionInfo{
+					Key:       core.MakeSessionKey(in.Agent, in.SessionID),
+					Agent:     in.Agent,
+					SessionID: in.SessionID,
+					Alias:     in.Alias,
+				})
+				return TextResult("ok", map[string]any{"session": s}), nil
+			}
+			if in.Action == "abort" && in.TaskID != "" {
+				if err := hub.AbortTask(in.TaskID); err != nil {
+					return nil, err
+				}
+				return TextResult("ok", map[string]any{"ok": true}), nil
+			}
+			if err := hub.ControlSession(ctx, in.Agent, in.SessionID, core.ControlAction{
+				Action:    in.Action,
+				Message:   in.Message,
+				Model:     in.Model,
+				Reasoning: in.Reasoning,
+			}); err != nil {
+				return nil, err
+			}
+			return TextResult("ok", map[string]any{"ok": true}), nil
+		},
+	})
+
+	s.AddTool(&ToolDef{
+		Name:        "app_models",
+		Description: "Load or refresh model catalog from the board UI.",
+		Meta:        metaAppOnly(),
+		InputSchema: map[string]any{"type": "object"},
+		Handler: func(ctx context.Context, raw json.RawMessage) (*ToolResult, error) {
+			var in struct {
+				Agent   core.AgentKind `json:"agent"`
+				Refresh bool           `json:"refresh"`
+			}
+			_ = json.Unmarshal(raw, &in)
+			if in.Agent == "" {
+				current := loadCatalog(ctx, in.Refresh)
+				return TextResult("ok", map[string]any{"models": current.models, "health": current.health}), nil
+			}
+			return TextResult("ok", map[string]any{"models": hub.ListModels(ctx, in.Agent, in.Refresh)}), nil
+		},
+	})
+
+	s.AddTool(&ToolDef{
+		Name:        "app_history",
+		Description: "Load historical transcript messages for previewing a selected session in the board UI.",
+		Meta:        metaAppOnly(),
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"agent":      map[string]any{"type": "string"},
+				"session_id": map[string]any{"type": "string"},
+				"limit":      map[string]any{"type": "integer"},
+			},
+		},
+		Handler: func(ctx context.Context, raw json.RawMessage) (*ToolResult, error) {
+			var in struct {
+				Agent     core.AgentKind `json:"agent"`
+				SessionID string         `json:"session_id"`
+				Limit     int            `json:"limit"`
+			}
+			_ = json.Unmarshal(raw, &in)
+			msgs, err := hub.LoadHistory(ctx, in.Agent, in.SessionID, in.Limit)
+			if err != nil {
+				return nil, err
+			}
+			return TextResult("ok", map[string]any{"messages": msgs}), nil
+		},
+	})
+
+	s.AddTool(&ToolDef{
+		Name:        "app_extensions",
+		Description: "Install, uninstall, or query optional Pi/OMP hot-attach TUI extensions.",
+		Meta:        metaAppOnly(),
+		InputSchema: map[string]any{"type": "object"},
+		Handler: func(_ context.Context, raw json.RawMessage) (*ToolResult, error) {
+			var in struct {
+				Action string         `json:"action"` // "list", "install", "uninstall"
+				Agent  core.AgentKind `json:"agent"`
+			}
+			_ = json.Unmarshal(raw, &in)
+			switch in.Action {
+			case "install":
+				if _, err := extmgr.Install(in.Agent); err != nil {
+					return nil, err
+				}
+			case "uninstall":
+				if _, err := extmgr.Uninstall(in.Agent); err != nil {
+					return nil, err
+				}
+			}
+			return TextResult("ok", map[string]any{"extensions": extmgr.ListStatuses()}), nil
+		},
+	})
+}

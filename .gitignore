@@ -1,0 +1,19 @@
+# Build outputs & binaries
+build/
+*.exe
+*.old
+*.tar.gz
+*.log
+
+# Frontend dependencies
+web/node_modules/
+
+# Local scratch / reference folders
+rust-usage/
+.tmp/
+
+# OS & editor artifacts
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

@@ -1,0 +1,1911 @@
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  App,
+  applyDocumentTheme,
+  applyHostStyleVariables,
+} from "@modelcontextprotocol/ext-apps";
+import {
+  IconAdjustmentsHorizontal,
+  IconCheck,
+  IconCopy,
+  IconCpu,
+  IconGitBranch,
+  IconLayoutGrid,
+  IconLayoutSidebar,
+  IconMessage,
+  IconPhoto,
+  IconPlayerStop,
+  IconPlus,
+  IconRefresh,
+  IconSend,
+  IconX,
+} from "@tabler/icons-react";
+import { MarkdownView } from "./components/MarkdownView";
+import { WorkersOverview } from "./components/WorkersOverview";
+import type {
+  AgentHealth,
+  AgentKind,
+  BridgeEvent,
+  ExtStatus,
+  HistoryMessage,
+  ModelInfo,
+  ResourcePolicy,
+  SessionInfo,
+  SnapshotPayload,
+  TaskRecord,
+} from "./types";
+
+interface ToolItem {
+  id: string;
+  toolName: string;
+  done: boolean;
+  isError?: boolean;
+}
+
+type StreamBlock =
+  | {
+      id: string;
+      kind: "user" | "assistant" | "thinking" | "error";
+      title?: string;
+      text: string;
+      images?: string[];
+      taskId?: string;
+      timestamp: string;
+    }
+  | {
+      id: string;
+      kind: "tool_group";
+      items: ToolItem[];
+      taskId?: string;
+      timestamp: string;
+    };
+
+// Keep the block key stable when later deltas advance the sequence.
+type StreamEvent = BridgeEvent & { firstSeq?: number };
+
+const DEFAULT_EFFORTS: Record<AgentKind, string[]> = {
+  codex: ["low", "medium", "high", "xhigh", "max", "ultra"],
+  omp: ["off", "minimal", "low", "medium", "high", "xhigh", "max", "auto"],
+  pi: ["off", "minimal", "low", "medium", "high", "xhigh", "max"],
+};
+
+function cleanTitle(s: string): string {
+  return s.replace(/[\uE000-\uF8FF]|\uDB80[\uDC00-\uDFFF]|[\uDB81-\uDBFF][\uDC00-\uDFFF]/g, "").trim();
+}
+
+function shortLabel(s: SessionInfo): string {
+  if (s.alias) return cleanTitle(s.alias);
+  if (s.title) return cleanTitle(s.title);
+  return s.sessionId.slice(0, 12);
+}
+
+function lastPathSegment(p?: string): string {
+  if (!p) return "";
+  const cleaned = p.replace(/[\\/]+$/, "");
+  const parts = cleaned.split(/[\\/]/);
+  return parts[parts.length - 1] || cleaned;
+}
+
+function pushTool(blocks: StreamBlock[], item: ToolItem, timestamp: string, taskId?: string) {
+  const prev = blocks[blocks.length - 1];
+  if (prev && prev.kind === "tool_group") {
+    prev.items.push(item);
+  } else {
+    blocks.push({
+      id: `tg-${item.id}`,
+      kind: "tool_group",
+      items: [item],
+      taskId,
+      timestamp,
+    });
+  }
+}
+
+function summarizeTools(items: ToolItem[]): string {
+  const counts = new Map<string, number>();
+  let running = 0;
+  for (const it of items) {
+    if (!it.done) running++;
+    counts.set(it.toolName, (counts.get(it.toolName) || 0) + 1);
+  }
+  const names = [...counts.entries()]
+    .slice(0, 3)
+    .map(([name, c]) => (c > 1 ? `${name} ×${c}` : name))
+    .join("、");
+  if (running > 0) {
+    return `工具执行中（${running} 进行中 / 共 ${items.length} 次）：${names}`;
+  }
+  return `已完成 ${items.length} 次工具调用：${names}`;
+}
+
+function appendEvents(prev: Record<string, StreamEvent[]>, events: BridgeEvent[]) {
+  const next = { ...prev };
+  for (const ev of events) {
+    const key = ev.sessionKey || `${ev.agent}:${ev.sessionId}`;
+    const existing = next[key];
+    const tail = existing?.at(-1);
+    if (tail && ev.seq <= tail.seq) continue;
+    const bucket = existing === prev[key] ? [...(existing || [])] : existing;
+    if ((ev.kind === "delta" || ev.kind === "thinking") && tail?.kind === ev.kind && tail.taskId === ev.taskId) {
+      bucket[bucket.length - 1] = {
+        ...tail,
+        seq: ev.seq,
+        firstSeq: tail.firstSeq ?? tail.seq,
+        text: (tail.text || "") + (ev.text || ""),
+      };
+    } else {
+      bucket.push(ev);
+      if (bucket.length > 400) bucket.splice(0, bucket.length - 400);
+    }
+    next[key] = bucket;
+  }
+  return next;
+}
+
+function foldEventsToBlocks(
+  history: HistoryMessage[],
+  events: StreamEvent[],
+  tasks: TaskRecord[]
+): StreamBlock[] {
+  const blocks: StreamBlock[] = [];
+
+  for (let i = 0; i < history.length; i++) {
+    const h = history[i];
+    if (h.role === "thinking") {
+      blocks.push({
+        id: `hist-th-${i}`,
+        kind: "thinking",
+        text: h.text,
+        timestamp: h.timestamp || "",
+      });
+    } else if (h.role === "tool") {
+      pushTool(
+        blocks,
+        { id: `hist-t-${i}`, toolName: h.toolName || "tool", done: true },
+        h.timestamp || ""
+      );
+    } else {
+      blocks.push({
+        id: `hist-${i}`,
+        kind: h.role === "user" ? "user" : "assistant",
+        title: h.role === "user" ? "历史指令" : undefined,
+        text: h.text,
+        timestamp: h.timestamp || "",
+      });
+    }
+  }
+
+  for (const ev of events) {
+    if (ev.kind === "task_started") {
+      blocks.push({
+        id: `u-${ev.seq}`,
+        kind: "user",
+        title: ev.taskId || "dispatch",
+        text: ev.text || "",
+        taskId: ev.taskId,
+        timestamp: ev.timestamp,
+      });
+    } else if (ev.kind === "thinking") {
+      if (!ev.text) continue;
+      const prev = blocks[blocks.length - 1];
+      if (prev && prev.kind === "thinking" && prev.taskId === ev.taskId) {
+        prev.text += ev.text;
+      } else {
+        const trimmed = ev.text.trimStart();
+        if (!trimmed) continue;
+        blocks.push({
+          id: `th-${ev.firstSeq ?? ev.seq}`,
+          kind: "thinking",
+          text: trimmed,
+          taskId: ev.taskId,
+          timestamp: ev.timestamp,
+        });
+      }
+    } else if (ev.kind === "delta") {
+      const prev = blocks[blocks.length - 1];
+      if (prev && prev.kind === "assistant" && prev.taskId === ev.taskId) {
+        prev.text += ev.text || "";
+      } else {
+        blocks.push({
+          id: `a-${ev.firstSeq ?? ev.seq}`,
+          kind: "assistant",
+          text: ev.text || "",
+          taskId: ev.taskId,
+          timestamp: ev.timestamp,
+        });
+      }
+    } else if (ev.kind === "message" && ev.role === "assistant" && ev.text) {
+      const prev = blocks[blocks.length - 1];
+      if (prev && prev.kind === "assistant" && prev.taskId === ev.taskId) {
+        prev.text = ev.text;
+      } else {
+        blocks.push({
+          id: `m-${ev.seq}`,
+          kind: "assistant",
+          text: ev.text,
+          taskId: ev.taskId,
+          timestamp: ev.timestamp,
+        });
+      }
+    } else if (ev.kind === "tool_start") {
+      pushTool(
+        blocks,
+        { id: ev.toolCallId || `s-${ev.seq}`, toolName: ev.toolName || "tool", done: false },
+        ev.timestamp,
+        ev.taskId
+      );
+    } else if (ev.kind === "tool_end") {
+      let updated = false;
+      for (let bi = blocks.length - 1; bi >= 0 && !updated; bi--) {
+        const blk = blocks[bi];
+        if (blk.kind !== "tool_group") continue;
+        const match = [...blk.items]
+          .reverse()
+          .find((it) => !it.done && (!ev.toolCallId || it.id === ev.toolCallId));
+        if (match) {
+          match.done = true;
+          match.isError = ev.isError;
+          updated = true;
+        }
+      }
+      if (!updated) {
+        pushTool(
+          blocks,
+          {
+            id: ev.toolCallId || `e-${ev.seq}`,
+            toolName: ev.toolName || "tool",
+            done: true,
+            isError: ev.isError,
+          },
+          ev.timestamp,
+          ev.taskId
+        );
+      }
+    } else if (ev.kind === "task_done" && (ev.text || (ev.images && ev.images.length > 0))) {
+      const prev = blocks[blocks.length - 1];
+      if (prev && prev.kind === "assistant" && prev.taskId === ev.taskId) {
+        if (ev.text) prev.text = ev.text;
+        if (ev.images && ev.images.length > 0) prev.images = ev.images;
+      } else {
+        blocks.push({
+          id: `done-${ev.seq}`,
+          kind: "assistant",
+          text: ev.text || "",
+          images: ev.images,
+          taskId: ev.taskId,
+          timestamp: ev.timestamp,
+        });
+      }
+    } else if (ev.kind === "task_error") {
+      blocks.push({
+        id: `err-${ev.seq}`,
+        kind: "error",
+        text: ev.text || "Task failed",
+        taskId: ev.taskId,
+        timestamp: ev.timestamp,
+      });
+    }
+  }
+
+  if (blocks.length === 0 && tasks.length > 0) {
+    for (const t of [...tasks].reverse()) {
+      blocks.push({
+        id: `tu-${t.id}`,
+        kind: "user",
+        title: t.id,
+        text: t.prompt,
+        taskId: t.id,
+        timestamp: t.createdAt,
+      });
+      if (t.result || (t.generatedImages && t.generatedImages.length > 0)) {
+        blocks.push({
+          id: `ta-${t.id}`,
+          kind: "assistant",
+          text: t.result || "",
+          images: t.generatedImages,
+          taskId: t.id,
+          timestamp: t.finishedAt || t.updatedAt,
+        });
+      }
+      if (t.error) {
+        blocks.push({
+          id: `te-${t.id}`,
+          kind: "error",
+          text: t.error,
+          taskId: t.id,
+          timestamp: t.finishedAt || t.updatedAt,
+        });
+      }
+    }
+  }
+  return blocks;
+}
+
+interface TimelineActions {
+  onOpenLink: (url: string) => void;
+  copyText: (text: string) => Promise<boolean>;
+  flash: (message: string) => void;
+  onSendBack?: (text: string) => void;
+}
+
+function sameBlock(a: StreamBlock, b: StreamBlock): boolean {
+  if (a.kind === "tool_group" && b.kind === "tool_group") {
+    return a.items.length === b.items.length && a.items.every((item, i) => {
+      const other = b.items[i];
+      return item.id === other.id && item.toolName === other.toolName &&
+        item.done === other.done && item.isError === other.isError;
+    });
+  }
+  return a.kind !== "tool_group" && b.kind !== "tool_group" && a.kind === b.kind &&
+    a.title === b.title && a.text === b.text && a.timestamp === b.timestamp && a.images === b.images;
+}
+
+const MessageBlock = React.memo(function MessageBlock({
+  block: b, agent, onOpenLink, copyText, flash, onSendBack,
+}: TimelineActions & { block: StreamBlock; agent: AgentKind }) {
+  if (b.kind === "thinking") {
+    return (
+      <details className="thinking-box">
+        <summary>思考过程 · {b.text.length} 字</summary>
+        <div className="thinking-body">
+          <MarkdownView text={b.text} onOpenLink={onOpenLink} onCopyText={copyText} />
+        </div>
+      </details>
+    );
+  }
+  if (b.kind === "tool_group") {
+    const hasRunning = b.items.some((x) => !x.done);
+    const hasErr = b.items.some((x) => x.isError);
+    return (
+      <details className="tool-group">
+        <summary>
+          <span
+            className={`dot ${hasRunning ? "running" : hasErr ? "failed" : "completed"}`}
+          />
+          <span>{summarizeTools(b.items)}</span>
+        </summary>
+        <div className="tool-group-list">
+          {b.items.map((it) => (
+            <span key={it.id} className="tool-chip">
+              <span
+                className={`dot ${
+                  !it.done ? "running" : it.isError ? "failed" : "completed"
+                }`}
+              />
+              <span>
+                {it.toolName} {!it.done ? "执行中" : it.isError ? "失败" : "完成"}
+              </span>
+            </span>
+          ))}
+        </div>
+      </details>
+    );
+  }
+  if (b.kind === "user") {
+    return (
+      <div className="msg-block msg-user">
+        <div className="msg-head">
+          <span className="msg-head-left">指令 · {b.title || "用户"}</span>
+          <span className="mono-metric">
+            {b.timestamp ? new Date(b.timestamp).toLocaleTimeString() : ""}
+          </span>
+        </div>
+        <MarkdownView text={b.text} onOpenLink={onOpenLink} onCopyText={copyText} />
+      </div>
+    );
+  }
+  if (b.kind === "error") {
+    return (
+      <div className="msg-block msg-error">
+        <div className="msg-head">
+          <span className="msg-head-left" style={{ color: "var(--err)" }}>
+            执行异常
+          </span>
+          <span className="mono-metric">
+            {b.timestamp ? new Date(b.timestamp).toLocaleTimeString() : ""}
+          </span>
+        </div>
+        <div className="thinking-body" style={{ marginTop: 2, color: "var(--fg-1)" }}>
+          {b.text}
+        </div>
+      </div>
+    );
+  }
+  return (
+    <div className="msg-block msg-assistant">
+      <div className="msg-head">
+        <span className="msg-head-left">
+          <span className={`agent-tag ${agent}`}>{agent}</span>
+          <span>回复</span>
+        </span>
+        <div className="msg-head-right">
+          <span className="mono-metric">
+            {b.timestamp ? new Date(b.timestamp).toLocaleTimeString() : ""}
+          </span>
+          <button
+            type="button"
+            className="mini-action"
+            onClick={async () => {
+              const ok = await copyText(b.text);
+              flash(ok ? "已复制该回复" : "复制失败");
+            }}
+          >
+            <IconCopy size={13} stroke={1.75} />
+            <span>复制</span>
+          </button>
+          {onSendBack && (
+            <button
+              type="button"
+              className="mini-action"
+              onClick={() => onSendBack(b.text)}
+            >
+              <IconSend size={13} stroke={1.75} />
+              <span>回传</span>
+            </button>
+          )}
+        </div>
+      </div>
+      <MarkdownView text={b.text} onOpenLink={onOpenLink} onCopyText={copyText} />
+      {b.images && b.images.length > 0 && (
+        <div className="gen-images-list">
+          {b.images.map((imgPath) => (
+            <button
+              key={imgPath}
+              type="button"
+              className="gen-image-chip"
+              title={`点击复制路径: ${imgPath}`}
+              onClick={async () => {
+                const ok = await copyText(imgPath);
+                flash(ok ? "已复制图片路径" : "复制失败");
+              }}
+            >
+              <IconPhoto size={14} stroke={1.75} />
+              <span className="gen-image-name">{lastPathSegment(imgPath)}</span>
+              <span className="gen-image-path">{imgPath}</span>
+              <IconCopy size={12} stroke={1.75} />
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}, (prev, next) =>
+  prev.agent === next.agent && prev.onOpenLink === next.onOpenLink &&
+  prev.copyText === next.copyText && prev.flash === next.flash &&
+  prev.onSendBack === next.onSendBack && sameBlock(prev.block, next.block)
+);
+
+const TIMELINE_PAGE_SIZE = 60;
+
+function ChatTimeline({
+  session, blocks, loading, ...actions
+}: TimelineActions & { session: SessionInfo; blocks: StreamBlock[]; loading: boolean }) {
+  const [visibleCount, setVisibleCount] = useState(TIMELINE_PAGE_SIZE);
+  const timelineRef = useRef<HTMLDivElement>(null);
+  const stickBottomRef = useRef(true);
+  const remaining = Math.max(0, blocks.length - visibleCount);
+
+  useEffect(() => {
+    const el = timelineRef.current;
+    if (el && stickBottomRef.current) el.scrollTop = el.scrollHeight;
+  }, [blocks.length, session.status, session.lastActivity]);
+
+  const isRunning = session.status === "running" || session.status === "queued";
+
+  return (
+    <div
+      className="timeline"
+      ref={timelineRef}
+      onScroll={(e) => {
+        const el = e.currentTarget;
+        stickBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 48;
+      }}
+    >
+      {blocks.length === 0 && !isRunning ? (
+        loading ? (
+          <div className="empty-state">正在加载历史聊天记录…</div>
+        ) : (
+          <div className="empty-state">
+            <div>
+              已选中 {session.agent.toUpperCase()} 会话（{session.mode} 模式），暂无历史对话文本。
+            </div>
+            <div>在下方输入消息即可在该会话上继续对话。</div>
+          </div>
+        )
+      ) : (
+        <>
+          {remaining > 0 && (
+            <button
+              type="button"
+              className="btn ghost"
+              style={{ alignSelf: "center", flexShrink: 0 }}
+              onClick={() => setVisibleCount((count) => count + TIMELINE_PAGE_SIZE)}
+            >
+              加载更早消息（剩余 {remaining} 条）
+            </button>
+          )}
+          {blocks.slice(remaining).map((block) => (
+            <MessageBlock key={block.id} block={block} agent={session.agent} {...actions} />
+          ))}
+          {isRunning && (
+            <div className="live-activity-bar">
+              <span className="dot running" />
+              <span>{session.lastActivity || "正在思考并执行中…"}</span>
+            </div>
+          )}
+        </>
+      )}
+    </div>
+  );
+}
+
+export function AppView() {
+  const appRef = useRef<App | null>(null);
+  const [connected, setConnected] = useState(false);
+  const [canMessageHost, setCanMessageHost] = useState(false);
+  const [canOpenLinks, setCanOpenLinks] = useState(false);
+
+  const [sessions, setSessions] = useState<SessionInfo[]>([]);
+  const [tasks, setTasks] = useState<TaskRecord[]>([]);
+  const [policy, setPolicy] = useState<ResourcePolicy>({ softWarnMb: 1536, hardLimitMb: 0 });
+  const [modelsByAgent, setModelsByAgent] = useState<Partial<Record<AgentKind, ModelInfo[]>>>({});
+  const [health, setHealth] = useState<AgentHealth[]>([]);
+  const [extensions, setExtensions] = useState<ExtStatus[]>([]);
+  const [eventsBySession, setEventsBySession] = useState<Record<string, StreamEvent[]>>({});
+  const [historyBySession, setHistoryBySession] = useState<Record<string, HistoryMessage[]>>({});
+  const [loadingHistoryKey, setLoadingHistoryKey] = useState<string>("");
+
+  const [viewMode, setViewMode] = useState<"chat" | "workers">("chat");
+  const [filterAgent, setFilterAgent] = useState<"all" | AgentKind>("all");
+  const [showCodexExec, setShowCodexExec] = useState(false);
+  const [selectedKey, setSelectedKey] = useState<string>("");
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [sheet, setSheet] = useState<"none" | "new" | "settings">("none");
+  const [copiedId, setCopiedId] = useState("");
+
+  const [draft, setDraft] = useState("");
+  const [deliverMode, setDeliverMode] = useState<"" | "steer" | "followUp">("");
+  const [sandbox, setSandbox] = useState<"read-only" | "workspace-write">("workspace-write");
+  const [selectedModel, setSelectedModel] = useState("");
+  const [selectedEffort, setSelectedEffort] = useState("");
+  const [modelSearch, setModelSearch] = useState("");
+  const [busyAction, setBusyAction] = useState(false);
+  const [toast, setToast] = useState("");
+
+  // New session form state
+  const [newAgent, setNewAgent] = useState<AgentKind>("codex");
+  const [newAlias, setNewAlias] = useState("");
+  const [newCwd, setNewCwd] = useState("");
+  const [newThreadId, setNewThreadId] = useState("");
+  const [newAttachHot, setNewAttachHot] = useState(false);
+  const [newModel, setNewModel] = useState("");
+  const [newEffort, setNewEffort] = useState("");
+  const [newSandbox, setNewSandbox] = useState<"read-only" | "workspace-write">("read-only");
+  const [newMemLimit, setNewMemLimit] = useState<number>(0);
+  const [newPrompt, setNewPrompt] = useState("");
+
+  const cursorRef = useRef<number>(0);
+  const stateVerRef = useRef<number>(0);
+  const receivedSnapshotRef = useRef(false);
+  const hasModelsRef = useRef(false);
+
+  const flash = useCallback((msg: string) => {
+    setToast(msg);
+    setTimeout(() => setToast((cur) => (cur === msg ? "" : cur)), 2400);
+  }, []);
+
+  const callTool = useCallback(async (name: string, args: Record<string, unknown> = {}) => {
+    const app = appRef.current;
+    if (!app) return null;
+    const res = await app.callServerTool({ name, arguments: args });
+    return (res as any)?.structuredContent ?? null;
+  }, []);
+
+  const copyText = useCallback(
+    async (text: string): Promise<boolean> => {
+      try {
+        const res = await callTool("app_control", { action: "copy", message: text });
+        if (res?.ok) return true;
+      } catch {
+        // fall through to browser clipboard
+      }
+      try {
+        if (navigator.clipboard?.writeText) {
+          await navigator.clipboard.writeText(text);
+          return true;
+        }
+      } catch {
+        // fall through to execCommand
+      }
+      try {
+        const ta = document.createElement("textarea");
+        ta.value = text;
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.focus();
+        ta.select();
+        const ok = document.execCommand("copy");
+        document.body.removeChild(ta);
+        return ok;
+      } catch {
+        return false;
+      }
+    },
+    [callTool]
+  );
+
+  const copySessionId = useCallback(
+    async (sessionId: string) => {
+      const ok = await copyText(sessionId);
+      if (ok) {
+        setCopiedId(sessionId);
+        setTimeout(() => setCopiedId((c) => (c === sessionId ? "" : c)), 1400);
+        flash(`已复制对话 ID: ${sessionId.slice(0, 12)}…`);
+      } else {
+        flash("复制失败，请手动选中复制");
+      }
+    },
+    [copyText, flash]
+  );
+
+  const applySnapshot = useCallback((snap: SnapshotPayload | null | undefined) => {
+    if (!snap) return;
+    if (snap.focusSessionKey) setSelectedKey(snap.focusSessionKey);
+    const version = snap.stateVersion;
+    if (typeof version !== "number" || version >= stateVerRef.current) {
+      if (typeof version === "number") stateVerRef.current = version;
+      if (snap.policy) setPolicy(snap.policy);
+      const nextSessions = snap.sessions;
+      if (Array.isArray(nextSessions)) {
+        setSessions(nextSessions);
+        setSelectedKey((prev) => {
+          if (prev) return prev;
+          const first = nextSessions.find(
+            (s) => !(s.agent === "codex" && s.mode === "history" && s.source === "exec")
+          );
+          return first?.key || nextSessions[0]?.key || "";
+        });
+      }
+      if (Array.isArray(snap.tasks)) setTasks(snap.tasks);
+    }
+    if (snap.models) {
+      hasModelsRef.current = true;
+      setModelsByAgent(snap.models);
+    }
+    if (Array.isArray(snap.health)) setHealth(snap.health);
+    if (Array.isArray(snap.extensions)) setExtensions(snap.extensions);
+  }, []);
+
+  useEffect(() => {
+    const app = new App({ name: "Antigravity Agent Bridge", version: "0.2.0" }, {});
+    appRef.current = app;
+    receivedSnapshotRef.current = false;
+    let alive = true;
+    let polling = false;
+    let pending: BridgeEvent[] = [];
+    let timer: ReturnType<typeof setTimeout> | undefined;
+
+    const flush = () => {
+      clearTimeout(timer);
+      timer = undefined;
+      if (pending.length === 0) return;
+      const batch = pending;
+      pending = [];
+      setEventsBySession((prev) => appendEvents(prev, batch));
+    };
+    const disconnect = () => {
+      if (!alive) return;
+      alive = false;
+      flush();
+      appRef.current = null;
+      setConnected(false);
+    };
+    const acceptSnapshot = (snap: SnapshotPayload | undefined) => {
+      if (!polling && typeof snap?.seq === "number") {
+        cursorRef.current = Math.max(cursorRef.current, snap.seq);
+      }
+      applySnapshot(snap);
+    };
+    app.onclose = disconnect;
+    app.onteardown = () => {
+      disconnect();
+      return {};
+    };
+    app.ontoolresult = (result) => {
+      if (!alive) return;
+      const snap = result.structuredContent as SnapshotPayload | undefined;
+      if (Array.isArray(snap?.sessions)) receivedSnapshotRef.current = true;
+      acceptSnapshot(snap);
+    };
+    app.onhostcontextchanged = (ctx) => {
+      if (!alive) return;
+      if (ctx.theme) applyDocumentTheme(ctx.theme);
+      if (ctx.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
+    };
+
+    const loop = async () => {
+      while (alive) {
+        try {
+          const data = await callTool("app_wait_events", {
+            cursor: cursorRef.current,
+            state_version: stateVerRef.current,
+            timeout_ms: 12000,
+          });
+          if (!alive || !data) continue;
+          if (typeof data.cursor === "number" && data.cursor > cursorRef.current) {
+            cursorRef.current = data.cursor;
+          }
+          applySnapshot(data);
+          if (!Array.isArray(data.events)) continue;
+          const events: BridgeEvent[] = data.events;
+          let split = events.length;
+          while (split > 0 && (events[split - 1].kind === "delta" || (events[split - 1].kind === "thinking" && Boolean(events[split - 1].text)))) split--;
+          if (split > 0) {
+            pending.push(...events.slice(0, split));
+            flush();
+          }
+          pending.push(...events.slice(split));
+          if (pending.length > 0) timer ??= setTimeout(flush, 60);
+        } catch {
+          flush();
+          if (alive) await new Promise((r) => setTimeout(r, 1200));
+        }
+      }
+    };
+
+    void (async () => {
+      try {
+        await app.connect();
+      } catch {
+        return; // Standalone preview.
+      }
+      if (!alive) return;
+      const ctx = app.getHostContext();
+      if (ctx?.theme) applyDocumentTheme(ctx.theme);
+      if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
+      const caps = app.getHostCapabilities();
+      setCanMessageHost(Boolean(caps?.message));
+      setCanOpenLinks(Boolean(caps?.openLinks));
+
+      if (!receivedSnapshotRef.current) {
+        const snap = await callTool("app_snapshot", { include_models: false }).catch(() => undefined);
+        if (!alive) return;
+        if (!receivedSnapshotRef.current) acceptSnapshot(snap);
+      }
+      setConnected(true);
+      polling = true;
+      void loop();
+
+      if (!hasModelsRef.current) {
+        const catalog = await callTool("app_models", { refresh: false }).catch(() => undefined);
+        if (alive && !hasModelsRef.current) applySnapshot(catalog);
+      }
+    })();
+
+    return () => {
+      alive = false;
+      flush();
+      void app.close();
+    };
+  }, [applySnapshot, callTool]);
+
+  const activeSession = useMemo(
+    () => sessions.find((s) => s.key === selectedKey) || null,
+    [sessions, selectedKey]
+  );
+
+  // Lazy-load historical transcript when switching session
+  useEffect(() => {
+    if (!connected || !activeSession) return;
+    if (activeSession.sessionId.startsWith("pending-")) return;
+    const key = activeSession.key;
+    if (historyBySession[key] !== undefined) return;
+
+    let cancelled = false;
+    setLoadingHistoryKey(key);
+    (async () => {
+      try {
+        const res = await callTool("app_history", {
+          agent: activeSession.agent,
+          session_id: activeSession.sessionId,
+          limit: 80,
+        });
+        if (cancelled) return;
+        const msgs = Array.isArray(res?.messages) ? (res.messages as HistoryMessage[]) : [];
+        setHistoryBySession((prev) => ({ ...prev, [key]: msgs }));
+      } catch {
+        if (!cancelled) {
+          setHistoryBySession((prev) => ({ ...prev, [key]: [] }));
+        }
+      } finally {
+        if (!cancelled) {
+          setLoadingHistoryKey((cur) => (cur === key ? "" : cur));
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [connected, activeSession?.key, activeSession?.agent, activeSession?.sessionId, historyBySession, callTool]);
+
+  useEffect(() => {
+    if (!activeSession) return;
+    setSelectedModel(activeSession.model || "");
+    setSelectedEffort(activeSession.thinking || "");
+  }, [activeSession?.key, activeSession?.model, activeSession?.thinking]);
+
+  const handleOpenLink = useCallback(
+    (url: string) => {
+      const app = appRef.current;
+      if (app && canOpenLinks) {
+        void app.openLink({ url });
+      } else {
+        navigator.clipboard?.writeText(url).catch(() => {});
+        flash("已复制链接地址");
+      }
+    },
+    [canOpenLinks, flash]
+  );
+
+  // Filter out Codex headless `exec` batch records by default (Q1=A)
+  const visibleCatalogSessions = useMemo(() => {
+    return sessions.filter((s) => {
+      if (showCodexExec) return true;
+      if (s.agent === "codex" && s.mode === "history" && s.source === "exec") return false;
+      return true;
+    });
+  }, [sessions, showCodexExec]);
+
+  const codexExecCount = useMemo(
+    () => sessions.filter((s) => s.agent === "codex" && s.mode === "history" && s.source === "exec").length,
+    [sessions]
+  );
+
+  const filteredSessions = useMemo(
+    () => visibleCatalogSessions.filter((s) => filterAgent === "all" || s.agent === filterAgent),
+    [visibleCatalogSessions, filterAgent]
+  );
+
+  // Dock workers: running, queued, or live managed/hot sessions
+  const dockWorkers = useMemo(() => {
+    return sessions.filter(
+      (s) =>
+        s.status === "running" ||
+        s.status === "queued" ||
+        s.mode === "hot" ||
+        (s.mode === "managed" && (s.activeProcs || 0) > 0)
+    );
+  }, [sessions]);
+
+  const runningCount = useMemo(
+    () => sessions.filter((s) => s.status === "running" || s.status === "queued").length,
+    [sessions]
+  );
+
+  const agentCounts = useMemo(() => {
+    const counts: Record<"all" | AgentKind, number> = { all: 0, codex: 0, omp: 0, pi: 0 };
+    for (const s of visibleCatalogSessions) {
+      counts.all++;
+      counts[s.agent]++;
+    }
+    return counts;
+  }, [visibleCatalogSessions]);
+
+  const activeOrHotSessions = useMemo(
+    () => filteredSessions.filter((s) => s.mode === "hot" || s.mode === "managed" || s.status === "running"),
+    [filteredSessions]
+  );
+
+  const historySessions = useMemo(
+    () => filteredSessions.filter((s) => s.mode === "history" && s.status !== "running"),
+    [filteredSessions]
+  );
+
+  const activeKey = activeSession?.key;
+  const activeTasks = useMemo(
+    () => (activeKey ? tasks.filter((t) => t.sessionKey === activeKey) : []),
+    [tasks, activeKey]
+  );
+  const history = activeKey ? historyBySession[activeKey] : undefined;
+  const events = activeKey ? eventsBySession[activeKey] : undefined;
+  const blocks = useMemo(
+    () => foldEventsToBlocks(history || [], events || [], activeTasks),
+    [history, events, activeTasks]
+  );
+
+  const currentAgentModels = useMemo(() => {
+    const agent = activeSession?.agent;
+    if (!agent) return [];
+    const list = modelsByAgent[agent] || [];
+    const q = modelSearch.trim().toLowerCase();
+    if (!q) return list;
+    return list.filter(
+      (m) =>
+        m.selector.toLowerCase().includes(q) ||
+        (m.displayName || "").toLowerCase().includes(q) ||
+        (m.provider || "").toLowerCase().includes(q)
+    );
+  }, [activeSession?.agent, modelsByAgent, modelSearch]);
+
+  const newAgentModels = useMemo(() => modelsByAgent[newAgent] || [], [modelsByAgent, newAgent]);
+
+  const effortsFor = useCallback(
+    (agent: AgentKind, modelSelector: string) => {
+      const m = (modelsByAgent[agent] || []).find((x) => x.selector === modelSelector || x.id === modelSelector);
+      if (m?.reasoningLevels && m.reasoningLevels.length > 0) return m.reasoningLevels;
+      return DEFAULT_EFFORTS[agent];
+    },
+    [modelsByAgent]
+  );
+
+  const handleSend = async () => {
+    if (!activeSession || !draft.trim() || busyAction) return;
+    const text = draft.trim();
+    setBusyAction(true);
+    try {
+      if (activeSession.status === "running" && (deliverMode === "steer" || deliverMode === "followUp")) {
+        await callTool("app_control", {
+          action: deliverMode === "steer" ? "steer" : "follow_up",
+          agent: activeSession.agent,
+          sessionId: activeSession.sessionId,
+          message: text,
+        });
+        flash(deliverMode === "steer" ? "已发送 steer 纠偏" : "已加入 followUp 队列");
+      } else {
+        await callTool("app_dispatch", {
+          agent: activeSession.agent,
+          sessionId: activeSession.sessionId,
+          alias: activeSession.alias,
+          attachHot: activeSession.mode === "hot",
+          resume: activeSession.mode === "history" || activeSession.mode === "hot",
+          deliverAs: deliverMode,
+          prompt: text,
+          cwd: activeSession.cwd,
+          model: selectedModel,
+          reasoningEffort: selectedEffort,
+          sandbox,
+        });
+      }
+      setDraft("");
+    } catch (err: any) {
+      flash(`发送失败: ${err?.message || err}`);
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
+  const handleAbortSession = async (target: SessionInfo) => {
+    try {
+      await callTool("app_control", {
+        action: "abort",
+        taskId: target.activeTaskId || "",
+        agent: target.agent,
+        sessionId: target.sessionId,
+      });
+      flash(`已中止 ${shortLabel(target)}`);
+    } catch (err: any) {
+      flash(`中止失败: ${err?.message || err}`);
+    }
+  };
+
+  const handleCloseSessionProc = async (target: SessionInfo) => {
+    try {
+      await callTool("app_control", {
+        action: "close",
+        agent: target.agent,
+        sessionId: target.sessionId,
+      });
+      const snap = await callTool("app_snapshot", { include_models: false });
+      applySnapshot(snap as SnapshotPayload);
+      flash(`已释放 ${shortLabel(target)} 进程树内存`);
+    } catch (err: any) {
+      flash(`释放失败: ${err?.message || err}`);
+    }
+  };
+
+  const handleAbortAll = async () => {
+    try {
+      const res = await callTool("app_control", { action: "abort_all" });
+      flash(`已中止 ${res?.aborted ?? 0} 个运行中子代理`);
+    } catch (err: any) {
+      flash(`全部中止失败: ${err?.message || err}`);
+    }
+  };
+
+  const handleCreateSession = async () => {
+    if (!newPrompt.trim() || busyAction) return;
+    setBusyAction(true);
+    try {
+      const res = await callTool("app_dispatch", {
+        agent: newAgent,
+        sessionId: newThreadId.trim(),
+        alias: newAlias.trim(),
+        attachHot: newAttachHot,
+        resume: Boolean(newThreadId.trim()),
+        cwd: newCwd.trim(),
+        model: newModel,
+        reasoningEffort: newEffort,
+        sandbox: newSandbox,
+        memoryLimitMb: newMemLimit,
+        prompt: newPrompt.trim(),
+      });
+      if (res?.task?.sessionKey) {
+        setSelectedKey(res.task.sessionKey);
+        setViewMode("chat");
+      }
+      setNewPrompt("");
+      setSheet("none");
+      flash("任务已派发");
+    } catch (err: any) {
+      flash(`派发失败: ${err?.message || err}`);
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
+  const sendMessageBack = async (text: string, label: string) => {
+    const app = appRef.current;
+    if (!app) return;
+    try {
+      await app.sendMessage({
+        role: "user",
+        content: [{ type: "text", text }],
+      });
+      flash(label);
+    } catch (err: any) {
+      flash(`回传失败: ${err?.message || err}`);
+    }
+  };
+
+  const handleSendBackToGemini = async (customText?: string) => {
+    if (!activeSession) return;
+    const latestTask = activeTasks[0];
+    const lastAssistant = [...blocks].reverse().find((b) => b.kind === "assistant");
+    const body =
+      customText ||
+      latestTask?.result ||
+      (lastAssistant && lastAssistant.kind === "assistant" ? lastAssistant.text : "") ||
+      latestTask?.error ||
+      "(暂无输出)";
+    const msg = [
+      `[Agent Bridge 回传] Agent=${activeSession.agent} Session=${shortLabel(activeSession)} (${activeSession.sessionId})`,
+      latestTask ? `Task=${latestTask.id} Status=${latestTask.status}` : "",
+      "",
+      body,
+    ]
+      .filter(Boolean)
+      .join("\n");
+    await sendMessageBack(msg, "已回传给当前 Gemini 对话");
+  };
+  const sendBackRef = useRef(handleSendBackToGemini);
+  useLayoutEffect(() => {
+    sendBackRef.current = handleSendBackToGemini;
+  });
+  const sendBackBlock = useCallback((text: string) => {
+    void sendBackRef.current(text);
+  }, []);
+
+  const handleBatchSendToGemini = async (targets: SessionInfo[]) => {
+    if (targets.length === 0) return;
+    const sections = targets.map((s) => {
+      const t = tasks.find((x) => x.sessionKey === s.key);
+      const evs = eventsBySession[s.key] || [];
+      const lastEv = [...evs].reverse().find((e) => e.kind === "task_done" || e.kind === "message");
+      const body = t?.result || lastEv?.text || t?.error || "(暂无输出)";
+      return [
+        `### [${s.agent.toUpperCase()}] ${shortLabel(s)} (${s.sessionId})`,
+        t ? `- Task: \`${t.id}\` | Status: \`${t.status}\`` : `- Status: \`${s.status}\``,
+        "",
+        body,
+      ].join("\n");
+    });
+    const combined = `[Agent Bridge 并发汇总回传 · ${targets.length} 个子代理]\n\n${sections.join("\n\n---\n\n")}`;
+    await sendMessageBack(combined, `已汇总回传 ${targets.length} 个子代理结果`);
+  };
+
+  const handleOpenSubagent = (agent: AgentKind, subId: string, parentTitle: string) => {
+    const key = `${agent}:${subId}`;
+    setSessions((prev) => {
+      if (prev.some((s) => s.key === key)) return prev;
+      return [
+        {
+          key,
+          agent,
+          sessionId: subId,
+          title: `${parentTitle} / 子代理`,
+          mode: "history",
+          status: "completed",
+          updatedAt: new Date().toISOString(),
+        },
+        ...prev,
+      ];
+    });
+    setSelectedKey(key);
+    setViewMode("chat");
+  };
+
+  const handleRefreshAll = async () => {
+    setBusyAction(true);
+    try {
+      const snap = await callTool("app_snapshot", { include_models: true });
+      applySnapshot(snap as SnapshotPayload);
+      applySnapshot(await callTool("app_models", { refresh: true }));
+      if (activeSession) {
+        setHistoryBySession((prev) => {
+          const next = { ...prev };
+          delete next[activeSession.key];
+          return next;
+        });
+      }
+      flash("会话、历史、内存与模型目录已刷新");
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
+  const handleUpdatePolicy = async (next: ResourcePolicy) => {
+    setPolicy(next);
+    try {
+      const res = await callTool("app_control", {
+        action: "set_policy",
+        softWarnMb: next.softWarnMb,
+        hardLimitMb: next.hardLimitMb,
+      });
+      if (res?.policy) setPolicy(res.policy);
+      flash("单会话内存策略已保存");
+    } catch (err: any) {
+      flash(`策略更新失败: ${err?.message || err}`);
+    }
+  };
+
+  const handleToggleExt = async (ext: ExtStatus) => {
+    try {
+      const res = await callTool("app_extensions", {
+        action: ext.installed ? "uninstall" : "install",
+        agent: ext.agent,
+      });
+      if (res?.extensions) setExtensions(res.extensions);
+      flash(`${ext.agent.toUpperCase()} 热扩展已${ext.installed ? "卸载" : "安装"}`);
+    } catch (err: any) {
+      flash(`操作失败: ${err?.message || err}`);
+    }
+  };
+
+  const renderCompactRow = (s: SessionInfo) => {
+    const dir = lastPathSegment(s.cwd);
+    const isCopied = copiedId === s.sessionId;
+    return (
+      <div key={s.key} className={`sess-item ${s.key === selectedKey ? "active" : ""}`}>
+        <span className={`sess-bar-accent ${s.agent}`} />
+        <button
+          type="button"
+          className="sess-item-btn"
+          title={`${shortLabel(s)}\nID: ${s.sessionId}${s.cwd ? `\n目录: ${s.cwd}` : ""}`}
+          onClick={() => {
+            setSelectedKey(s.key);
+            setViewMode("chat");
+            setDrawerOpen(false);
+          }}
+        >
+          {s.status === "running" && <span className="dot running" />}
+          <span className="sess-item-title">{shortLabel(s)}</span>
+          {s.subagents && s.subagents.length > 0 && (
+            <span className="proc-pill">+{s.subagents.length}</span>
+          )}
+          {dir && <span className="sess-item-dir">{dir}</span>}
+        </button>
+        <button
+          type="button"
+          className="icon-btn sess-item-copy"
+          aria-label="复制对话 ID"
+          title={`复制对话 ID: ${s.sessionId}`}
+          onClick={(e) => {
+            e.stopPropagation();
+            copySessionId(s.sessionId);
+          }}
+        >
+          {isCopied ? <IconCheck size={13} stroke={2} /> : <IconCopy size={13} stroke={1.75} />}
+        </button>
+      </div>
+    );
+  };
+
+  return (
+    <div className="shell">
+      {/* Row 1: Compact Header */}
+      <header className="topbar">
+        <div className="brand">
+          <span className="brand-mark" />
+          <span className="brand-title">Agent Bridge</span>
+        </div>
+        <div className="top-actions">
+          <button
+            type="button"
+            className={`btn ghost ${drawerOpen ? "active-toggle" : ""}`}
+            onClick={() => setDrawerOpen((v) => !v)}
+            title="打开会话列表（先选 Agent，再选对话）"
+          >
+            <IconLayoutSidebar size={15} stroke={1.75} />
+            <span>会话 ({visibleCatalogSessions.length})</span>
+          </button>
+          <button
+            type="button"
+            className="btn primary"
+            onClick={() => setSheet("new")}
+            title="新建或附着会话"
+          >
+            <IconPlus size={14} stroke={2} />
+            <span>新任务</span>
+          </button>
+          <button
+            type="button"
+            className="icon-btn"
+            onClick={handleRefreshAll}
+            disabled={busyAction}
+            aria-label="刷新"
+            title="刷新会话、历史与模型"
+          >
+            <IconRefresh size={15} stroke={1.75} />
+          </button>
+          <button
+            type="button"
+            className="icon-btn"
+            onClick={() => setSheet("settings")}
+            aria-label="设置"
+            title="内存策略、内核状态与热扩展"
+          >
+            <IconAdjustmentsHorizontal size={15} stroke={1.75} />
+          </button>
+        </div>
+      </header>
+
+      {/* Row 2: Dedicated Multi-Subagent Bar (Q2=A) */}
+      <div className="workers-dock">
+        {dockWorkers.length === 0 ? (
+          <div className="workers-dock-idle">
+            <IconCpu size={14} stroke={1.75} />
+            <span>空闲 · 0 个运行中子代理</span>
+          </div>
+        ) : (
+          <div className="workers-dock-strip">
+            {dockWorkers.map((s) => (
+              <div
+                key={s.key}
+                className={`worker-pill ${s.key === selectedKey && viewMode === "chat" ? "active" : ""}`}
+              >
+                <button
+                  type="button"
+                  className="worker-pill-main"
+                  onClick={() => {
+                    setSelectedKey(s.key);
+                    setViewMode("chat");
+                  }}
+                  title={`${shortLabel(s)} · ${s.lastActivity || s.status}`}
+                >
+                  <span className={`dot ${s.status || "completed"}`} />
+                  <span className={`agent-tag ${s.agent}`}>{s.agent}</span>
+                  <span className="worker-pill-name">{shortLabel(s)}</span>
+                  {(s.memoryMb || 0) > 0 && (
+                    <span className="mono-metric">{s.memoryMb!.toFixed(0)}M</span>
+                  )}
+                </button>
+                {s.status === "running" && (
+                  <button
+                    type="button"
+                    className="worker-pill-stop"
+                    aria-label="中止子代理"
+                    title="中止该子代理"
+                    onClick={() => handleAbortSession(s)}
+                  >
+                    <IconPlayerStop size={13} stroke={2} />
+                  </button>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
+        <div className="dock-right">
+          <button
+            type="button"
+            className={`btn ghost ${viewMode === "workers" ? "active-toggle" : ""}`}
+            style={{ padding: "3px 7px" }}
+            onClick={() => setViewMode((m) => (m === "workers" ? "chat" : "workers"))}
+            title="切换并发子代理总览"
+          >
+            {viewMode === "workers" ? (
+              <>
+                <IconMessage size={14} stroke={1.75} />
+                <span>对话</span>
+              </>
+            ) : (
+              <>
+                <IconLayoutGrid size={14} stroke={1.75} />
+                <span>总览{runningCount > 0 ? ` (${runningCount})` : ""}</span>
+              </>
+            )}
+          </button>
+        </div>
+      </div>
+
+      {/* Main Content */}
+      <div className="body">
+        {/* Session Drawer / Sidebar: Select Agent First, Then Compact Session Rows */}
+        <aside className={`sidebar ${drawerOpen ? "drawer-open" : ""}`}>
+          <div className="sidebar-top">
+            <div className="sidebar-header-row">
+              <strong style={{ fontSize: 13 }}>选择 Agent 与对话</strong>
+              <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                {codexExecCount > 0 && (filterAgent === "all" || filterAgent === "codex") && (
+                  <label className="exec-toggle" title="显示无头 codex exec 批处理历史记录">
+                    <input
+                      type="checkbox"
+                      checked={showCodexExec}
+                      onChange={(e) => setShowCodexExec(e.target.checked)}
+                    />
+                    <span>含 exec ({codexExecCount})</span>
+                  </label>
+                )}
+                {drawerOpen && (
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    aria-label="关闭会话抽屉"
+                    onClick={() => setDrawerOpen(false)}
+                  >
+                    <IconX size={15} stroke={1.75} />
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div className="sidebar-agent-tabs">
+              {(["all", "codex", "omp", "pi"] as const).map((k) => (
+                <button
+                  type="button"
+                  key={k}
+                  className={`s-tab ${filterAgent === k ? "active" : ""}`}
+                  onClick={() => setFilterAgent(k)}
+                >
+                  <span>{k === "all" ? "全部" : k.toUpperCase()}</span>
+                  <span className="mono-metric">{agentCounts[k]}</span>
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="session-list">
+            {activeOrHotSessions.length > 0 && (
+              <>
+                <div className="sess-group-title">活跃 / 热附着 ({activeOrHotSessions.length})</div>
+                {activeOrHotSessions.map(renderCompactRow)}
+              </>
+            )}
+
+            {historySessions.length > 0 && (
+              <>
+                <div className="sess-group-title">历史对话 ({historySessions.length})</div>
+                {historySessions.map(renderCompactRow)}
+              </>
+            )}
+
+            {filteredSessions.length === 0 && (
+              <div className="empty-state">暂无匹配对话，点击右上角「新任务」发起协作。</div>
+            )}
+          </div>
+        </aside>
+
+        {/* Main Panel: Workers Overview OR Focused Chat */}
+        <main className="main">
+          {viewMode === "workers" ? (
+            <WorkersOverview
+              sessions={sessions}
+              tasks={tasks}
+              policy={policy}
+              filterAgent={filterAgent}
+              canMessageHost={canMessageHost}
+              onFocusSession={(k) => {
+                setSelectedKey(k);
+                setViewMode("chat");
+              }}
+              onCopySessionId={copySessionId}
+              onOpenSubagent={handleOpenSubagent}
+              onAbortSession={handleAbortSession}
+              onCloseSessionProc={handleCloseSessionProc}
+              onAbortAll={handleAbortAll}
+              onBatchSendToGemini={handleBatchSendToGemini}
+              onNewTask={() => setSheet("new")}
+              shortLabel={shortLabel}
+            />
+          ) : activeSession ? (
+            <>
+              <div className="session-bar">
+                <div className="session-bar-row">
+                  <div className="session-meta-top">
+                    <span className={`dot ${activeSession.status || "completed"}`} />
+                    <span className={`agent-tag ${activeSession.agent}`}>{activeSession.agent}</span>
+                    {activeSession.mode === "hot" && <span className="agent-tag hot">HOT</span>}
+                    <strong title={shortLabel(activeSession)}>{shortLabel(activeSession)}</strong>
+                  </div>
+                  <div className="top-actions">
+                    {(activeSession.memoryMb || 0) > 0 && (
+                      <span
+                        className={`proc-pill ${
+                          policy.softWarnMb > 0 && (activeSession.memoryMb || 0) >= policy.softWarnMb
+                            ? "text-warn"
+                            : ""
+                        }`}
+                        title={`当前进程树内存（${activeSession.activeProcs || 1} 个进程）`}
+                      >
+                        {activeSession.memoryMb!.toFixed(0)} MB
+                        {(activeSession.activeProcs || 0) > 1 ? ` · ${activeSession.activeProcs}p` : ""}
+                      </span>
+                    )}
+                    {activeSession.status === "running" && (
+                      <button
+                        type="button"
+                        className="btn danger"
+                        onClick={() => handleAbortSession(activeSession)}
+                      >
+                        <IconPlayerStop size={14} stroke={1.75} />
+                        <span>中止</span>
+                      </button>
+                    )}
+                    {canMessageHost && (
+                      <button
+                        type="button"
+                        className="btn"
+                        onClick={() => handleSendBackToGemini()}
+                        title="将本轮输出发回当前 Gemini 对话"
+                      >
+                        <IconSend size={14} stroke={1.75} />
+                        <span>回传</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                <div className="session-meta-line">
+                  <button
+                    type="button"
+                    className="id-copy-chip"
+                    onClick={() => copySessionId(activeSession.sessionId)}
+                    title={`点击复制完整对话 ID: ${activeSession.sessionId}`}
+                  >
+                    {copiedId === activeSession.sessionId ? (
+                      <IconCheck size={13} stroke={2} />
+                    ) : (
+                      <IconCopy size={13} stroke={1.75} />
+                    )}
+                    <span>{activeSession.sessionId.slice(0, 12)}</span>
+                  </button>
+                  {activeSession.cwd && (
+                    <span className="session-cwd" title={activeSession.cwd}>
+                      {activeSession.cwd}
+                    </span>
+                  )}
+                </div>
+
+                {activeSession.subagents && activeSession.subagents.length > 0 && (
+                  <details className="subagent-tree">
+                    <summary>
+                      <IconGitBranch size={14} stroke={1.75} />
+                      <span>嵌套子代理 ({activeSession.subagents.length})</span>
+                    </summary>
+                    <div className="subagent-list">
+                      {activeSession.subagents.map((sub) => (
+                        <button
+                          type="button"
+                          key={sub.id}
+                          className="subagent-item"
+                          onClick={() =>
+                            handleOpenSubagent(activeSession.agent, sub.id, shortLabel(activeSession))
+                          }
+                        >
+                          <span className={`dot ${sub.status || "completed"}`} />
+                          <span className="subagent-role">{sub.role || "subagent"}</span>
+                          <span className="subagent-title">{sub.title || sub.id.slice(0, 14)}</span>
+                        </button>
+                      ))}
+                    </div>
+                  </details>
+                )}
+              </div>
+
+              <ChatTimeline
+                key={activeSession.key}
+                session={activeSession}
+                blocks={blocks}
+                loading={loadingHistoryKey === activeSession.key}
+                onOpenLink={handleOpenLink}
+                copyText={copyText}
+                flash={flash}
+                onSendBack={canMessageHost ? sendBackBlock : undefined}
+              />
+
+              {/* Bottom Composer */}
+              <div className="composer">
+                <div className="control-row">
+                  <select
+                    className="select"
+                    style={{ flex: "1 1 140px" }}
+                    value={selectedModel}
+                    onChange={(e) => setSelectedModel(e.target.value)}
+                    title="模型（留空沿用 Agent 默认）"
+                  >
+                    <option value="">默认模型</option>
+                    {currentAgentModels.map((m) => (
+                      <option key={m.selector} value={m.selector}>
+                        {m.provider ? `[${m.provider}] ` : ""}
+                        {m.displayName || m.id}
+                        {m.isDefault ? " (默认)" : ""}
+                      </option>
+                    ))}
+                    {selectedModel && !currentAgentModels.some((m) => m.selector === selectedModel) && (
+                      <option value={selectedModel}>{selectedModel}</option>
+                    )}
+                  </select>
+
+                  <select
+                    className="select"
+                    value={selectedEffort}
+                    onChange={(e) => setSelectedEffort(e.target.value)}
+                    title="思考强度"
+                  >
+                    <option value="">默认思考</option>
+                    {effortsFor(activeSession.agent, selectedModel).map((lv) => (
+                      <option key={lv} value={lv}>
+                        {lv}
+                      </option>
+                    ))}
+                  </select>
+
+                  <select
+                    className="select"
+                    value={sandbox}
+                    onChange={(e) => setSandbox(e.target.value as any)}
+                    title="沙箱权限"
+                  >
+                    <option value="read-only">read-only</option>
+                    <option value="workspace-write">workspace-write</option>
+                  </select>
+                </div>
+
+                <textarea
+                  className="textarea"
+                  placeholder={`向 ${shortLabel(activeSession)} 发送指令… (Ctrl+Enter 发送)`}
+                  value={draft}
+                  onChange={(e) => setDraft(e.target.value)}
+                  onKeyDown={(e) => {
+                    if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+                      e.preventDefault();
+                      void handleSend();
+                    }
+                  }}
+                />
+
+                <div className="composer-foot">
+                  <div className="control-row">
+                    {activeSession.agent !== "codex" && (
+                      <select
+                        className="select"
+                        value={deliverMode}
+                        onChange={(e) => setDeliverMode(e.target.value as any)}
+                      >
+                        <option value="">标准发送</option>
+                        <option value="steer">steer (中途纠偏)</option>
+                        <option value="followUp">followUp (排队追加)</option>
+                      </select>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    className="btn primary"
+                    disabled={busyAction || !draft.trim()}
+                    onClick={handleSend}
+                  >
+                    <IconSend size={14} stroke={1.8} />
+                    <span>发送</span>
+                  </button>
+                </div>
+              </div>
+            </>
+          ) : (
+            <div className="empty-state">
+              <strong>Antigravity Agent Bridge</strong>
+              <div>在右上角「会话」先选 Agent 再选对话，或点「新任务」启动多个并发子代理。</div>
+              <button type="button" className="btn primary" onClick={() => setSheet("new")}>
+                <IconPlus size={14} stroke={2} />
+                <span>新建或附着会话</span>
+              </button>
+            </div>
+          )}
+
+          {/* New Session / Attach Sheet */}
+          {sheet === "new" && (
+            <div className="sheet" onClick={() => setSheet("none")}>
+              <div className="sheet-card" onClick={(e) => e.stopPropagation()}>
+                <div className="sheet-title">
+                  <span>新建任务 / 附着会话</span>
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    aria-label="关闭"
+                    onClick={() => setSheet("none")}
+                  >
+                    <IconX size={16} stroke={1.75} />
+                  </button>
+                </div>
+
+                <div className="control-row">
+                  <div className="field" style={{ flex: 1 }}>
+                    <label>目标 Agent</label>
+                    <select
+                      className="select"
+                      value={newAgent}
+                      onChange={(e) => {
+                        setNewAgent(e.target.value as AgentKind);
+                        setNewModel("");
+                        setNewEffort("");
+                      }}
+                    >
+                      <option value="codex">Codex</option>
+                      <option value="omp">Oh My Pi (omp)</option>
+                      <option value="pi">Pi</option>
+                    </select>
+                  </div>
+                  <div className="field" style={{ flex: 1 }}>
+                    <label>会话别名 (并发区分)</label>
+                    <input
+                      className="input"
+                      placeholder="如 codex-api"
+                      value={newAlias}
+                      onChange={(e) => setNewAlias(e.target.value)}
+                    />
+                  </div>
+                </div>
+
+                <div className="control-row">
+                  <div className="field" style={{ flex: 2 }}>
+                    <label>模型 ({newAgentModels.length} 个可选)</label>
+                    <select
+                      className="select"
+                      value={newModel}
+                      onChange={(e) => setNewModel(e.target.value)}
+                    >
+                      <option value="">沿用 Agent 默认配置</option>
+                      {newAgentModels.map((m) => (
+                        <option key={m.selector} value={m.selector}>
+                          {m.provider ? `[${m.provider}] ` : ""}
+                          {m.displayName || m.id}
+                          {m.isDefault ? " (默认)" : ""}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div className="field" style={{ flex: 1 }}>
+                    <label>思考强度</label>
+                    <select
+                      className="select"
+                      value={newEffort}
+                      onChange={(e) => setNewEffort(e.target.value)}
+                    >
+                      <option value="">默认</option>
+                      {effortsFor(newAgent, newModel).map((lv) => (
+                        <option key={lv} value={lv}>
+                          {lv}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+
+                <div className="control-row">
+                  <div className="field" style={{ flex: 1 }}>
+                    <label>权限沙箱</label>
+                    <select
+                      className="select"
+                      value={newSandbox}
+                      onChange={(e) => setNewSandbox(e.target.value as any)}
+                    >
+                      <option value="read-only">read-only (只读)</option>
+                      <option value="workspace-write">workspace-write (工作区可写)</option>
+                    </select>
+                  </div>
+                  <div className="field" style={{ flex: 1 }}>
+                    <label>单会话内存硬上限</label>
+                    <select
+                      className="select"
+                      value={newMemLimit}
+                      onChange={(e) => setNewMemLimit(Number(e.target.value))}
+                    >
+                      <option value={0}>沿用全局策略</option>
+                      <option value={1024}>1024 MB</option>
+                      <option value={2048}>2048 MB</option>
+                      <option value={4096}>4096 MB</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div className="control-row">
+                  <div className="field" style={{ flex: 1 }}>
+                    <label>已有 Session / Thread ID (留空新建)</label>
+                    <input
+                      className="input"
+                      placeholder="粘贴对话 ID"
+                      value={newThreadId}
+                      onChange={(e) => setNewThreadId(e.target.value)}
+                    />
+                  </div>
+                  <div className="field" style={{ flex: 1 }}>
+                    <label>工作目录 (可选)</label>
+                    <input
+                      className="input"
+                      placeholder="如 E:\my-project"
+                      value={newCwd}
+                      onChange={(e) => setNewCwd(e.target.value)}
+                    />
+                  </div>
+                </div>
+
+                <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 13 }}>
+                  <input
+                    type="checkbox"
+                    checked={newAttachHot}
+                    onChange={(e) => setNewAttachHot(e.target.checked)}
+                  />
+                  热附着已打开的桌面端 / TUI 会话
+                </label>
+
+                <div className="field">
+                  <label>任务指令</label>
+                  <textarea
+                    className="textarea"
+                    placeholder="输入交给该 Agent 执行的任务…"
+                    value={newPrompt}
+                    onChange={(e) => setNewPrompt(e.target.value)}
+                  />
+                </div>
+
+                <div className="composer-foot">
+                  <button type="button" className="btn" onClick={() => setSheet("none")}>
+                    取消
+                  </button>
+                  <button
+                    type="button"
+                    className="btn primary"
+                    disabled={busyAction || !newPrompt.trim()}
+                    onClick={handleCreateSession}
+                  >
+                    立即派发
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* Settings Sheet */}
+          {sheet === "settings" && (
+            <div className="sheet" onClick={() => setSheet("none")}>
+              <div className="sheet-card" onClick={(e) => e.stopPropagation()}>
+                <div className="sheet-title">
+                  <span>资源策略、内核与热扩展</span>
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    aria-label="关闭"
+                    onClick={() => setSheet("none")}
+                  >
+                    <IconX size={16} stroke={1.75} />
+                  </button>
+                </div>
+
+                <div className="sess-group-title" style={{ paddingLeft: 0 }}>
+                  单 Agent 会话进程树内存策略（含嵌套子代理）
+                </div>
+                <div className="control-row">
+                  <div className="field" style={{ flex: 1 }}>
+                    <label>看板软预警阈值</label>
+                    <select
+                      className="select"
+                      value={policy.softWarnMb}
+                      onChange={(e) =>
+                        handleUpdatePolicy({ ...policy, softWarnMb: Number(e.target.value) })
+                      }
+                    >
+                      <option value={0}>关闭预警</option>
+                      <option value={1024}>1024 MB</option>
+                      <option value={1536}>1536 MB (推荐)</option>
+                      <option value={2048}>2048 MB</option>
+                      <option value={4096}>4096 MB</option>
+                    </select>
+                  </div>
+                  <div className="field" style={{ flex: 1 }}>
+                    <label>Job Object 内核硬上限</label>
+                    <select
+                      className="select"
+                      value={policy.hardLimitMb}
+                      onChange={(e) =>
+                        handleUpdatePolicy({ ...policy, hardLimitMb: Number(e.target.value) })
+                      }
+                    >
+                      <option value={0}>不硬杀（仅监控+连根清理）</option>
+                      <option value={1024}>1024 MB</option>
+                      <option value={2048}>2048 MB</option>
+                      <option value={4096}>4096 MB</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div className="sess-group-title" style={{ paddingLeft: 0 }}>
+                  本机 Agent 内核探测
+                </div>
+                {health.map((h) => (
+                  <div key={h.agent} className="status-row">
+                    <div style={{ minWidth: 0 }}>
+                      <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                        <span className={`dot ${h.available ? "completed" : "failed"}`} />
+                        <strong>{h.displayName}</strong>
+                        <span className="mono-metric" style={{ color: "var(--fg-2)" }}>
+                          {h.version || (h.available ? "ready" : "未就绪")}
+                        </span>
+                      </div>
+                      <div
+                        className="mono-metric"
+                        style={{ color: "var(--fg-3)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
+                        title={h.path || h.error}
+                      >
+                        {h.path || h.error}
+                      </div>
+                    </div>
+                  </div>
+                ))}
+
+                <div className="sess-group-title" style={{ paddingLeft: 0 }}>
+                  Pi / OMP 终端 TUI 热附着扩展（可选）
+                </div>
+                {extensions.map((ext) => (
+                  <div key={ext.agent} className="status-row">
+                    <div style={{ minWidth: 0 }}>
+                      <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                        <span className={`agent-tag ${ext.agent}`}>{ext.agent}</span>
+                        <span>{ext.installed ? "已安装" : "未安装"}</span>
+                      </div>
+                      <div
+                        className="mono-metric"
+                        style={{ color: "var(--fg-3)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
+                        title={ext.path}
+                      >
+                        {ext.path}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      className={`btn ${ext.installed ? "danger" : "primary"}`}
+                      onClick={() => handleToggleExt(ext)}
+                    >
+                      {ext.installed ? "卸载" : "一键安装"}
+                    </button>
+                  </div>
+                ))}
+
+                <div className="field">
+                  <label>快速过滤当前会话模型列表</label>
+                  <input
+                    className="input"
+                    placeholder="按 provider 或模型名筛选…"
+                    value={modelSearch}
+                    onChange={(e) => setModelSearch(e.target.value)}
+                  />
+                </div>
+              </div>
+            </div>
+          )}
+        </main>
+      </div>
+
+      {toast && <div className="toast">{toast}</div>}
+    </div>
+  );
+}

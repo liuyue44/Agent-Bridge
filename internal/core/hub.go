@@ -1,0 +1,491 @@
+package core
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"fmt"
+	"strings"
+	"sync"
+	"time"
+)
+
+// Hub orchestrates pluggable adapters, concurrent sessions per agent,
+// task execution goroutines, and hot-session updates from local IPC.
+type Hub struct {
+	Registry *Registry
+	Store    *Store
+
+	mu          sync.Mutex
+	cancelTasks map[string]context.CancelFunc
+	hotBridge   HotBridge
+	closed      bool
+	tasks       sync.WaitGroup
+}
+
+func NewHub(reg *Registry, store *Store) *Hub {
+	return &Hub{
+		Registry:    reg,
+		Store:       store,
+		cancelTasks: make(map[string]context.CancelFunc),
+	}
+}
+
+func (h *Hub) SetHotBridge(b HotBridge) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.hotBridge = b
+}
+
+func (h *Hub) HotBridge() HotBridge {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.hotBridge
+}
+
+func newTaskID() string {
+	var b [6]byte
+	_, _ = rand.Read(b[:])
+	return "tsk_" + hex.EncodeToString(b[:])
+}
+
+// DispatchAsync starts an agent turn in the background and returns immediately.
+func (h *Hub) DispatchAsync(req DispatchRequest) (*TaskRecord, error) {
+	ad, err := h.Registry.Get(req.Agent)
+	if err != nil {
+		return nil, err
+	}
+	if req.TaskID == "" {
+		req.TaskID = newTaskID()
+	}
+	if req.MemoryLimitMB == 0 {
+		req.MemoryLimitMB = h.Store.Policy().HardLimitMB
+	}
+	if req.SessionID == "" && req.Alias != "" {
+		if existing, ok := h.Store.ResolveAlias(req.Agent, req.Alias); ok {
+			req.SessionID = existing.SessionID
+			req.Resume = true
+			if existing.Mode == ModeHot {
+				req.AttachHot = true
+			}
+		}
+	}
+
+	tempSessID := req.SessionID
+	if tempSessID == "" {
+		tempSessID = "pending-" + req.TaskID
+	}
+	sessKey := MakeSessionKey(req.Agent, tempSessID)
+	mode := ModeManaged
+	if req.AttachHot && req.SessionID != "" {
+		mode = ModeHot
+	} else if hb := h.HotBridge(); hb != nil && req.SessionID != "" && hb.HasHotSession(req.Agent, req.SessionID) {
+		mode = ModeHot
+	}
+
+	now := time.Now().UTC()
+	task := &TaskRecord{
+		ID:         req.TaskID,
+		Agent:      req.Agent,
+		SessionKey: sessKey,
+		SessionID:  tempSessID,
+		Alias:      req.Alias,
+		Mode:       mode,
+		Prompt:     req.Prompt,
+		Model:      req.Model,
+		Reasoning:  req.ReasoningEffort,
+		Sandbox:    req.Sandbox,
+		Cwd:        req.Cwd,
+		Status:     TaskRunning,
+		CreatedAt:  now,
+		UpdatedAt:  now,
+	}
+	runCtx, cancel := context.WithCancel(context.Background())
+	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		cancel()
+		return nil, fmt.Errorf("hub is closed")
+	}
+	h.tasks.Add(1)
+	h.cancelTasks[task.ID] = cancel
+	h.mu.Unlock()
+
+	h.Store.PutTask(task)
+
+	title := trimTitle(req.Prompt)
+	startedAt := now
+	h.Store.UpsertSession(SessionInfo{
+		Key:           sessKey,
+		Agent:         req.Agent,
+		SessionID:     tempSessID,
+		Alias:         req.Alias,
+		Title:         title,
+		Mode:          mode,
+		Status:        TaskRunning,
+		Cwd:           req.Cwd,
+		Model:         req.Model,
+		Thinking:      req.ReasoningEffort,
+		ActiveTask:    task.ID,
+		LastActivity:  "已启动",
+		StartedAt:     &startedAt,
+		MemoryLimitMB: req.MemoryLimitMB,
+		UpdatedAt:     now,
+	})
+
+	h.Store.AppendEvent(Event{
+		Kind:       EventTaskStarted,
+		Agent:      req.Agent,
+		SessionKey: sessKey,
+		SessionID:  tempSessID,
+		TaskID:     task.ID,
+		Role:       "user",
+		Text:       req.Prompt,
+	})
+
+	go h.runTask(runCtx, cancel, ad, req, *task)
+	return task, nil
+}
+
+func (h *Hub) runTask(ctx context.Context, cancel context.CancelFunc, ad Adapter, req DispatchRequest, task TaskRecord) {
+	defer h.tasks.Done()
+	defer cancel()
+	defer func() {
+		h.mu.Lock()
+		delete(h.cancelTasks, task.ID)
+		h.mu.Unlock()
+	}()
+
+	currentKey := task.SessionKey
+	currentSessID := task.SessionID
+	var textBuf strings.Builder
+	var genImages []string
+	seenImages := make(map[string]bool)
+
+	migrate := func(id string) bool {
+		if id == "" || id == currentSessID {
+			return false
+		}
+		oldKey := currentKey
+		currentSessID, currentKey = id, MakeSessionKey(req.Agent, id)
+		h.Store.MigrateSession(oldKey, currentKey)
+		task.SessionID, task.SessionKey = currentSessID, currentKey
+		return true
+	}
+
+	emit := func(ev Event) {
+		ev.Agent = req.Agent
+		ev.TaskID = task.ID
+		if migrate(ev.SessionID) {
+			task.UpdatedAt = time.Now().UTC()
+			h.Store.PutTask(&task)
+			src := ""
+			if req.Agent == AgentCodex && !req.Worktree {
+				src = "vscode"
+			}
+			h.Store.UpsertSession(SessionInfo{
+				Key:        currentKey,
+				Agent:      req.Agent,
+				SessionID:  currentSessID,
+				Alias:      req.Alias,
+				Title:      trimTitle(req.Prompt),
+				Mode:       task.Mode,
+				Status:     TaskRunning,
+				Cwd:        req.Cwd,
+				Source:     src,
+				Model:      req.Model,
+				Thinking:   req.ReasoningEffort,
+				ActiveTask: task.ID,
+			})
+		}
+		for _, img := range ev.Images {
+			if img != "" && !seenImages[img] {
+				seenImages[img] = true
+				genImages = append(genImages, img)
+			}
+		}
+		if ev.Kind == EventSessionUpdate && ev.Text == "" && len(ev.Images) > 0 {
+			return
+		}
+		ev.SessionID = currentSessID
+		ev.SessionKey = currentKey
+		var activity string
+		switch ev.Kind {
+		case EventToolStart:
+			activity = "执行工具: " + ev.ToolName
+		case EventToolEnd:
+			activity = "工具完成: " + ev.ToolName
+		case EventThinking:
+			activity = "深度思考中…"
+		case EventDelta:
+			textBuf.WriteString(ev.Text)
+			activity = "正在生成回复…"
+		case EventMessage:
+			if ev.Role == "assistant" && ev.Text != "" {
+				textBuf.Reset()
+				textBuf.WriteString(ev.Text)
+				activity = "已输出阶段回复"
+			}
+		}
+		if activity != "" {
+			if cur, ok := h.Store.GetSession(currentKey); ok && cur.LastActivity != activity {
+				cur.LastActivity = activity
+				h.Store.UpsertSession(cur)
+			}
+		}
+		h.Store.AppendEvent(ev)
+	}
+
+	finalSessID, finalText, err := ad.Dispatch(ctx, req, emit)
+	var mode SessionMode
+	if migrate(finalSessID) {
+		mode = task.Mode
+	}
+	if finalText == "" {
+		finalText = textBuf.String()
+	}
+
+	now := time.Now().UTC()
+	task.UpdatedAt = now
+	task.FinishedAt = &now
+	task.GeneratedImages = genImages
+
+	switch {
+	case err != nil && ctx.Err() == context.Canceled:
+		task.Status = TaskAborted
+		task.Error = "aborted"
+		task.Result = finalText
+	case err != nil:
+		task.Status = TaskFailed
+		task.Error = err.Error()
+		task.Result = finalText
+	default:
+		task.Status = TaskCompleted
+		task.Result = finalText
+	}
+
+	h.Store.PutTask(&task)
+	doneLabel := "已完成"
+	if task.Status == TaskFailed {
+		doneLabel = "执行失败"
+	} else if task.Status == TaskAborted {
+		doneLabel = "已中止"
+	}
+	h.Store.UpsertSession(SessionInfo{
+		Key:          currentKey,
+		Agent:        req.Agent,
+		SessionID:    currentSessID,
+		Alias:        req.Alias,
+		Mode:         mode,
+		Status:       task.Status,
+		Cwd:          req.Cwd,
+		Model:        req.Model,
+		Thinking:     req.ReasoningEffort,
+		ActiveTask:   "",
+		LastActivity: doneLabel,
+		UpdatedAt:    now,
+	})
+
+	evKind := EventTaskDone
+	evText := task.Result
+	isErr := false
+	if task.Status == TaskFailed || task.Status == TaskAborted {
+		evKind = EventTaskError
+		if task.Error != "" {
+			evText = task.Error
+		}
+		isErr = true
+	}
+	h.Store.AppendEvent(Event{
+		Kind:       evKind,
+		Agent:      req.Agent,
+		SessionKey: currentKey,
+		SessionID:  currentSessID,
+		TaskID:     task.ID,
+		Role:       "assistant",
+		Text:       evText,
+		Images:     genImages,
+		IsError:    isErr,
+	})
+}
+
+// Close stops dispatching and waits for final task updates to reach the store.
+func (h *Hub) Close() {
+	h.mu.Lock()
+	h.closed = true
+	for _, cancel := range h.cancelTasks {
+		cancel()
+	}
+	h.mu.Unlock()
+	h.tasks.Wait()
+}
+
+func (h *Hub) AbortTask(taskID string) error {
+	h.mu.Lock()
+	cancel, ok := h.cancelTasks[taskID]
+	h.mu.Unlock()
+	if ok {
+		cancel()
+	}
+	if task, exists := h.Store.GetTask(taskID); exists {
+		if ad, err := h.Registry.Get(task.Agent); err == nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			_ = ad.Control(ctx, task.SessionID, ControlAction{Action: "abort"})
+		}
+		return nil
+	}
+	if !ok {
+		return fmt.Errorf("task not found or not running: %s", taskID)
+	}
+	return nil
+}
+
+func (h *Hub) AbortAll() int {
+	h.mu.Lock()
+	ids := make([]string, 0, len(h.cancelTasks))
+	for id := range h.cancelTasks {
+		ids = append(ids, id)
+	}
+	h.mu.Unlock()
+	for _, id := range ids {
+		_ = h.AbortTask(id)
+	}
+	return len(ids)
+}
+
+// AttachLiveMetrics enriches a session slice with live per-session process-tree memory & proc counts.
+func (h *Hub) AttachLiveMetrics(sessions []SessionInfo) []SessionInfo {
+	if len(sessions) == 0 {
+		return sessions
+	}
+	byKey := make(map[SessionKey]SessionMetrics)
+	for _, ad := range h.Registry.All() {
+		mp, ok := ad.(MetricsProvider)
+		if !ok {
+			continue
+		}
+		for sid, m := range mp.SessionMetrics() {
+			byKey[MakeSessionKey(ad.Kind(), sid)] = m
+		}
+	}
+	for i := range sessions {
+		if m, ok := byKey[sessions[i].Key]; ok {
+			sessions[i].MemoryMB = m.MemoryMB
+			sessions[i].PeakMemoryMB = m.PeakMemoryMB
+			sessions[i].MemoryLimitMB = m.LimitMB
+			sessions[i].ActiveProcs = m.ActiveProcs
+		}
+	}
+	return sessions
+}
+
+func (h *Hub) ControlSession(ctx context.Context, agent AgentKind, sessionID string, act ControlAction) error {
+	ad, err := h.Registry.Get(agent)
+	if err != nil {
+		return err
+	}
+	if err := ad.Control(ctx, sessionID, act); err != nil {
+		return err
+	}
+	if act.Action == "set_model" {
+		h.Store.UpsertSession(SessionInfo{
+			Key:      MakeSessionKey(agent, sessionID),
+			Agent:    agent,
+			SessionID: sessionID,
+			Model:    act.Model,
+			Thinking: act.Reasoning,
+		})
+	}
+	return nil
+}
+
+// RefreshSessions merges live managed/hot sessions with discovered history from adapters.
+func (h *Hub) RefreshSessions(ctx context.Context, agent AgentKind, limit int) []SessionInfo {
+	if limit <= 0 {
+		limit = 30
+	}
+	targets := h.Registry.All()
+	if agent != "" {
+		if ad, err := h.Registry.Get(agent); err == nil {
+			targets = []Adapter{ad}
+		} else {
+			targets = nil
+		}
+	}
+
+	var wg sync.WaitGroup
+	for _, ad := range targets {
+		ad := ad
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			list, err := ad.DiscoverSessions(ctx, limit)
+			if err != nil {
+				return
+			}
+			for _, s := range list {
+				h.Store.upsertSession(s, true)
+			}
+		}()
+	}
+	wg.Wait()
+
+	if hb := h.HotBridge(); hb != nil {
+		for _, hs := range hb.ListHotSessions(agent) {
+			hs.Mode = ModeHot
+			h.Store.UpsertSession(hs)
+		}
+	}
+	return h.Store.ListSessions(agent)
+}
+
+func (h *Hub) LoadHistory(ctx context.Context, agent AgentKind, sessionID string, limit int) ([]HistoryMessage, error) {
+	ad, err := h.Registry.Get(agent)
+	if err != nil {
+		return nil, err
+	}
+	loader, ok := ad.(HistoryLoader)
+	if !ok {
+		return nil, nil
+	}
+	if limit <= 0 || limit > 200 {
+		limit = 80
+	}
+	return loader.LoadHistory(ctx, sessionID, limit)
+}
+
+func (h *Hub) ListModels(ctx context.Context, agent AgentKind, refresh bool) map[AgentKind][]ModelInfo {
+	out := make(map[AgentKind][]ModelInfo)
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+
+	for _, ad := range h.Registry.All() {
+		if agent != "" && ad.Kind() != agent {
+			continue
+		}
+		ad := ad
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			models, err := ad.ListModels(ctx, refresh)
+			if err != nil {
+				return
+			}
+			mu.Lock()
+			out[ad.Kind()] = models
+			mu.Unlock()
+		}()
+	}
+	wg.Wait()
+	return out
+}
+
+func trimTitle(s string) string {
+	s = strings.TrimSpace(strings.ReplaceAll(s, "\n", " "))
+	r := []rune(s)
+	if len(r) > 48 {
+		return string(r[:48]) + "…"
+	}
+	return s
+}

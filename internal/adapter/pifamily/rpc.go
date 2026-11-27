@@ -1,0 +1,515 @@
+package pifamily
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os/exec"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/antigravity/agent-bridge/internal/core"
+	"github.com/antigravity/agent-bridge/internal/proclimit"
+)
+
+// rpcSession wraps a single long-lived `pi --mode rpc` or `omp --mode rpc` subprocess.
+// Each concurrent conversation gets its own isolated rpcSession instance and Job Object.
+type rpcSession struct {
+	cmd    *exec.Cmd
+	stdin  io.WriteCloser
+	stdout io.ReadCloser
+	guard  *proclimit.Guard
+
+	writeGate chan struct{}
+	reqSeq    atomic.Int64
+
+	mu        sync.Mutex
+	sessionID string
+	sessFile  string
+	lastUsed  time.Time
+	closed    bool
+	respWait  map[string]chan rpcResponse
+	turn      *activeTurn
+	doneCh    chan struct{}
+}
+
+type rpcResponse struct {
+	ID      string          `json:"id"`
+	Command string          `json:"command"`
+	Success bool            `json:"success"`
+	Error   string          `json:"error"`
+	Data    json.RawMessage `json:"data"`
+}
+
+type activeTurn struct {
+	emit   core.EmitFunc
+	doneCh chan turnOutcome
+	buf    strings.Builder
+}
+
+type turnOutcome struct {
+	text string
+	err  error
+}
+
+func startRPCSession(ctx context.Context, bin string, args []string, cwd, knownSessionID string, memLimitMB int) (*rpcSession, error) {
+	cmd := exec.Command(bin, args...)
+	if cwd != "" {
+		cmd.Dir = cwd
+	}
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return nil, err
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		_ = stdin.Close()
+		return nil, err
+	}
+	if err := cmd.Start(); err != nil {
+		_ = stdin.Close()
+		_ = stdout.Close()
+		return nil, err
+	}
+
+	guard, _ := proclimit.NewGuard(memLimitMB)
+	if guard != nil && cmd.Process != nil {
+		_ = guard.Attach(cmd.Process.Pid)
+	}
+
+	s := &rpcSession{
+		cmd:       cmd,
+		stdin:     stdin,
+		stdout:    stdout,
+		guard:     guard,
+		writeGate: make(chan struct{}, 1),
+		sessionID: knownSessionID,
+		lastUsed:  time.Now(),
+		respWait:  make(map[string]chan rpcResponse),
+		doneCh:    make(chan struct{}),
+	}
+	go s.readLoop()
+
+	// Query initial state to learn the canonical sessionId/sessionFile immediately.
+	stateCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	if resp, err := s.call(stateCtx, map[string]any{"type": "get_state"}); err == nil && resp.Success {
+		var st struct {
+			SessionID   string `json:"sessionId"`
+			SessionFile string `json:"sessionFile"`
+		}
+		if json.Unmarshal(resp.Data, &st) == nil {
+			s.mu.Lock()
+			if st.SessionID != "" {
+				s.sessionID = st.SessionID
+			}
+			if st.SessionFile != "" {
+				s.sessFile = st.SessionFile
+			}
+			s.mu.Unlock()
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		_ = s.Close()
+		return nil, err
+	}
+	if !s.touch() {
+		_ = s.Close()
+		return nil, errors.New("rpc process exited during startup")
+	}
+	return s, nil
+}
+
+func (s *rpcSession) readLoop() {
+	defer close(s.doneCh)
+	scanner := bufio.NewScanner(s.stdout)
+	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+	for scanner.Scan() {
+		line := scanner.Bytes()
+		if len(line) == 0 {
+			continue
+		}
+		s.handleLine(line)
+	}
+	// A failed scan can leave the child blocked while writing the rest of the line.
+	s.stop()
+	_ = s.cmd.Wait()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for id, ch := range s.respWait {
+		close(ch)
+		delete(s.respWait, id)
+	}
+	if s.turn != nil {
+		err := scanner.Err()
+		if err == nil {
+			err = errors.New("rpc process exited")
+		}
+		s.turn.doneCh <- turnOutcome{text: s.turn.buf.String(), err: err}
+		s.turn = nil
+	}
+}
+
+func (s *rpcSession) handleLine(line []byte) {
+	var env struct {
+		Type string `json:"type"`
+		ID   string `json:"id"`
+	}
+	if json.Unmarshal(line, &env) != nil {
+		return
+	}
+
+	if env.Type == "response" && env.ID != "" {
+		var resp rpcResponse
+		if json.Unmarshal(line, &resp) == nil {
+			s.mu.Lock()
+			ch := s.respWait[resp.ID]
+			delete(s.respWait, resp.ID)
+			s.lastUsed = time.Now()
+			s.mu.Unlock()
+			if ch != nil {
+				ch <- resp
+			}
+		}
+		return
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	turn := s.turn
+	if turn == nil || s.closed {
+		return
+	}
+	ev, finalText, finished, err := parseRPCEvent(line, s.sessionID)
+	if ev != nil {
+		if ev.Kind == core.EventDelta {
+			turn.buf.WriteString(ev.Text)
+		} else if ev.Kind == core.EventMessage && ev.Role == "assistant" && ev.Text != "" {
+			turn.buf.Reset()
+			turn.buf.WriteString(ev.Text)
+		}
+		if turn.emit != nil {
+			turn.emit(*ev)
+		}
+	}
+	if finished {
+		if finalText == "" {
+			finalText = turn.buf.String()
+		}
+		s.turn = nil
+		s.lastUsed = time.Now()
+		turn.doneCh <- turnOutcome{text: finalText, err: err}
+	}
+}
+
+func parseRPCEvent(line []byte, sessionID string) (*core.Event, string, bool, error) {
+	var raw struct {
+		Type                  string          `json:"type"`
+		ToolName              string          `json:"toolName"`
+		Name                  string          `json:"name"`
+		ToolCallID            string          `json:"toolCallId"`
+		IsError               bool            `json:"isError"`
+		Error                 string          `json:"error"`
+		Delta                 string          `json:"delta"`
+		AssistantMessageEvent json.RawMessage `json:"assistantMessageEvent"`
+		Message               json.RawMessage `json:"message"`
+		Messages              json.RawMessage `json:"messages"`
+	}
+	if json.Unmarshal(line, &raw) != nil {
+		return nil, "", false, nil
+	}
+
+	switch raw.Type {
+	case "message_update":
+		delta := raw.Delta
+		evType := ""
+		if len(raw.AssistantMessageEvent) > 0 {
+			var inner struct {
+				Type  string `json:"type"`
+				Delta string `json:"delta"`
+			}
+			if json.Unmarshal(raw.AssistantMessageEvent, &inner) == nil {
+				evType = inner.Type
+				if inner.Delta != "" {
+					delta = inner.Delta
+				}
+			}
+		}
+		if delta == "" {
+			return nil, "", false, nil
+		}
+		kind := core.EventDelta
+		if strings.Contains(evType, "thinking") {
+			kind = core.EventThinking
+		}
+		return &core.Event{Kind: kind, SessionID: sessionID, Role: "assistant", Text: delta}, "", false, nil
+
+	case "tool_execution_start":
+		name := raw.ToolName
+		if name == "" {
+			name = raw.Name
+		}
+		return &core.Event{Kind: core.EventToolStart, SessionID: sessionID, ToolName: name, ToolCallID: raw.ToolCallID}, "", false, nil
+
+	case "tool_execution_end":
+		name := raw.ToolName
+		if name == "" {
+			name = raw.Name
+		}
+		return &core.Event{Kind: core.EventToolEnd, SessionID: sessionID, ToolName: name, ToolCallID: raw.ToolCallID, IsError: raw.IsError}, "", false, nil
+
+	case "message_end":
+		if text := extractMessageText(raw.Message); text != "" {
+			return &core.Event{Kind: core.EventMessage, SessionID: sessionID, Role: "assistant", Text: text}, "", false, nil
+		}
+
+	case "agent_end", "agent_settled":
+		var final string
+		if len(raw.Messages) > 0 {
+			var msgs []json.RawMessage
+			if json.Unmarshal(raw.Messages, &msgs) == nil {
+				for i := len(msgs) - 1; i >= 0; i-- {
+					if t := extractMessageText(msgs[i]); t != "" {
+						final = t
+						break
+					}
+				}
+			}
+		}
+		var err error
+		if raw.Error != "" {
+			err = errors.New(raw.Error)
+		}
+		return nil, final, true, err
+	}
+	return nil, "", false, nil
+}
+
+func extractMessageText(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var msg struct {
+		Role    string          `json:"role"`
+		Content json.RawMessage `json:"content"`
+	}
+	if json.Unmarshal(raw, &msg) != nil || (msg.Role != "" && msg.Role != "assistant") {
+		return ""
+	}
+	var str string
+	if json.Unmarshal(msg.Content, &str) == nil {
+		return str
+	}
+	var blocks []struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	}
+	if json.Unmarshal(msg.Content, &blocks) == nil {
+		var parts []string
+		for _, b := range blocks {
+			if b.Text != "" && (b.Type == "" || b.Type == "text" || b.Type == "output_text") {
+				parts = append(parts, b.Text)
+			}
+		}
+		return strings.Join(parts, "")
+	}
+	return ""
+}
+
+func (s *rpcSession) call(ctx context.Context, payload map[string]any) (rpcResponse, error) {
+	id := fmt.Sprintf("r-%d", s.reqSeq.Add(1))
+	payload["id"] = id
+
+	ch := make(chan rpcResponse, 1)
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return rpcResponse{}, errors.New("rpc session closed")
+	}
+	s.respWait[id] = ch
+	s.lastUsed = time.Now()
+	s.mu.Unlock()
+
+	if err := s.writeJSON(ctx, payload); err != nil {
+		s.mu.Lock()
+		delete(s.respWait, id)
+		s.mu.Unlock()
+		return rpcResponse{}, err
+	}
+
+	select {
+	case resp, ok := <-ch:
+		if !ok {
+			return rpcResponse{}, errors.New("rpc session closed while waiting response")
+		}
+		return resp, nil
+	case <-ctx.Done():
+		s.mu.Lock()
+		delete(s.respWait, id)
+		s.mu.Unlock()
+		return rpcResponse{}, ctx.Err()
+	}
+}
+
+func (s *rpcSession) writeJSON(ctx context.Context, v any) error {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	select {
+	case s.writeGate <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-s.doneCh:
+		return errors.New("rpc session closed")
+	}
+	defer func() { <-s.writeGate }()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	stop := context.AfterFunc(ctx, s.stop)
+	_, err = s.stdin.Write(append(raw, '\n'))
+	stop()
+	if err != nil {
+		s.stop()
+	}
+	return err
+}
+
+func (s *rpcSession) RunTurn(ctx context.Context, prompt, deliverAs string, emit core.EmitFunc) (string, error) {
+	turn := &activeTurn{emit: emit, doneCh: make(chan turnOutcome, 1)}
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return "", errors.New("rpc session closed")
+	}
+	if s.turn != nil {
+		s.mu.Unlock()
+		// Queue onto already running turn via steer/follow_up without blocking.
+		cmdType := "follow_up"
+		if deliverAs == "steer" {
+			cmdType = "steer"
+		}
+		resp, err := s.call(ctx, map[string]any{"type": cmdType, "message": prompt})
+		if err != nil {
+			return "", err
+		}
+		if !resp.Success {
+			return "", errors.New(resp.Error)
+		}
+		return "queued (" + cmdType + ")", nil
+	}
+	s.turn = turn
+	s.mu.Unlock()
+
+	cmd := map[string]any{"type": "prompt", "message": prompt}
+	if deliverAs != "" {
+		cmd["streamingBehavior"] = deliverAs
+	}
+	resp, err := s.call(ctx, cmd)
+	if err != nil {
+		if ctx.Err() != nil {
+			return s.abortTurn(turn, ctx.Err())
+		}
+		return s.clearTurn(turn), err
+	}
+	if !resp.Success {
+		return s.clearTurn(turn), errors.New(resp.Error)
+	}
+
+	select {
+	case out := <-turn.doneCh:
+		return out.text, out.err
+	case <-ctx.Done():
+		return s.abortTurn(turn, ctx.Err())
+	}
+}
+
+func (s *rpcSession) abortTurn(turn *activeTurn, cause error) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if resp, err := s.call(ctx, map[string]any{"type": "abort"}); err == nil && resp.Success {
+		select {
+		case out := <-turn.doneCh:
+			return out.text, cause
+		case <-ctx.Done():
+		}
+	}
+	s.stop()
+	return s.clearTurn(turn), cause
+}
+
+func (s *rpcSession) clearTurn(turn *activeTurn) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.turn == turn {
+		s.turn = nil
+		s.lastUsed = time.Now()
+	}
+	return turn.buf.String()
+}
+
+func (s *rpcSession) isIdleExpired(ttl time.Duration) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.closed || (s.turn == nil && len(s.respWait) == 0 && time.Since(s.lastUsed) > ttl)
+}
+
+func (s *rpcSession) touch() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return false
+	}
+	s.lastUsed = time.Now()
+	return true
+}
+
+func (s *rpcSession) ID() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.sessionID
+}
+
+func (s *rpcSession) Metrics() core.SessionMetrics {
+	if s.guard == nil {
+		return core.SessionMetrics{}
+	}
+	st := s.guard.Stats()
+	return core.SessionMetrics{
+		MemoryMB:     st.MemoryMB,
+		PeakMemoryMB: st.PeakMemoryMB,
+		LimitMB:      st.LimitMB,
+		ActiveProcs:  st.ActiveProcs,
+	}
+}
+
+func (s *rpcSession) stop() {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
+	s.closed = true
+	s.mu.Unlock()
+
+	if s.guard != nil {
+		_ = s.guard.Close()
+	}
+	if s.cmd.Process != nil {
+		_ = s.cmd.Process.Kill()
+	}
+	_ = s.stdin.Close()
+	_ = s.stdout.Close()
+}
+
+func (s *rpcSession) Close() error {
+	s.stop()
+	<-s.doneCh
+	return nil
+}

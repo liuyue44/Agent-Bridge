@@ -1,0 +1,43 @@
+---
+name: agent-bridge
+description: 通过 Antigravity Agent Bridge 统一调度本机 Codex、OMP 与 Pi 多并发会话及 Codex 原生生图/参考图改图，支持右侧实时看板、Codex 桌面版双向可见、工作区生图自动落盘与零轮询异步唤醒回传。
+---
+
+# Antigravity Agent Bridge 协作指南
+
+本插件由单文件 Go 二进制驱动，提供 MCP App（右侧实时看板 + 调度工具）、Windows Named Pipe 异步等待回传、每会话 Windows Job Object 进程树内存控制，以及 Codex 原生 `app-server` 通道（新建对话默认在 Codex 桌面版可见）。
+
+## 标准协作流程
+
+1. **按需查看会话与模型**：
+   - 调用 `agent_list_sessions` 查看托管会话、热附着会话与历史会话（若用户从右侧看板复制了完整会话 ID，可直接作为 `session_id` 续聊）。
+   - 需要指定非默认模型或思考强度时，调用 `agent_list_models` 获取本机最新可用模型列表。
+2. **派发任务与聚焦看板**：
+   - 调用 `agent_dispatch`：
+     - `agent`：`codex` / `omp` / `pi`
+     - `prompt`：具体指令（派给 Codex / GPT 时务必写清最小验收范围，要求精简校验、避免反复复检与冗余防御代码）
+     - `cwd`：**始终传入当前 Antigravity 对话的工作区路径**，确保会话归属正确且生图自动落盘到工作区
+     - `model` / `reasoning_effort`：用户未指定时**省略不传**，直接沿用本机配置（Codex 默认沿用 `config.toml` 的 `gpt-6.2-sol` + `max`）；用户明确指定时必须原样透传
+     - `sandbox`：由主控显式指定（只读分析与纯生图传 `read-only`，代码修改传 `workspace-write`，禁止默认 `danger-full-access`）
+     - `alias`：同 Agent 多并发时指定可读别名（如 `codex-api`、`omp-test`）
+     - `session_id` + `resume: true`：在已有会话上续聊（Codex 归档会话会自动尝试 `unarchive`）
+     - `session_id` + `attach_hot: true`：热附着已打开的 Codex Desktop/TUI 或已装热扩展的 `pi` / `omp` TUI
+     - `memory_limit_mb`：可选，为单个高内存子代理进程树设置 Windows Job Object 硬上限（MB；0 表示沿用全局策略）
+   - 需要打开或切换聚焦右侧 **Agent Bridge** 面板时，紧接着调用 `agent_open_board(session_key)`（`agent_dispatch` 本身不重复声明 UI 入口，避免菜单重项）。
+3. **Codex 原生生图与参考图改图**：
+   - 使用 `agent_dispatch(agent="codex", sandbox="read-only", cwd="<当前工作区>", ...)`：
+     - 传参考图：使用 `images: ["C:/path/to/ref1.png", ...]`
+     - 指定落盘位置：可选传 `output_file`（单图直出目标文件）或 `output_dir`（批量归集目录）；**未指定时后端自动将本轮新增图片复制到 `<cwd>/generated_images/`**，并在任务结果的 `generated_images` 字段与右侧看板中返回最终路径
+     - 提示词写清：明确要求调用原生图像生成工具直接出图（不用 matplotlib/ASCII 代替）、构图比例、风格配色、必须出现的精确文字及禁止元素
+   - 任务完成后**必须调用 `read_file` 目视验收**返回的 `generated_images`；需微调时直接复用同一 `session_id` + `resume: true` 多轮改图。
+4. **严格限制 Codex / GPT 过度校验（强制）**：
+   - 派单给 Codex / GPT 写代码或改 Bug 时，在任务要求中明确边界：
+     - **执行层**：只做一次与改动直接相关的最小必要构建/专项测试验证，严禁无新改动反复重跑测试、严禁反复重读已看文件、严禁为小改额外编写大堆测试或冒烟脚本；
+     - **代码层**：仅在外部输入、IO 与公共接口边界做必要校验，内部可信路径严禁堆砌冗余判空、重复验证包装层或假设性兜底代码。
+5. **零轮询异步自动回传（可选）**：
+   - 需要等外部 Agent 跑完自动唤醒继续下一棒时，将 `agent_dispatch` 返回的绝对路径 `waitCommand` 通过 `run_command` 放入后台执行（`WaitMsBeforeAsync: 500`，`NotificationTimeoutSeconds: 600`）：
+     - 单个任务：直接执行返回的 `waitCommand`
+     - 多个并发任务：`<agent-bridge.exe 绝对路径> wait --mode all <id1> <id2>`（或 `--mode any` 谁先完成先唤醒）
+   - 放养后台任务无需等待，用户可在右侧看板实时观察并在「总览」里批量管理或点击「回传」。
+6. **过程控制**：
+   - 使用 `agent_control` 对运行中会话执行 `abort`、`steer`、`follow_up`、`set_model` 或 `close`。

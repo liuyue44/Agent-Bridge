@@ -1,0 +1,251 @@
+package codex
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/antigravity/agent-bridge/internal/core"
+	"github.com/klauspost/compress/zstd"
+)
+
+func TestResolveBinarySemVer(t *testing.T) {
+	tmp := t.TempDir()
+	for _, ver := range []string{"cli-0.160.1", "cli-0.168.0-alpha.1", "cli-0.167.2"} {
+		dir := filepath.Join(tmp, "OpenAI", "Codex", ver)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "codex.exe"), []byte("bin"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("CODEX_CLI_PATH", "")
+	t.Setenv("LOCALAPPDATA", tmp)
+
+	path, ver, err := ResolveBinary()
+	if err != nil {
+		t.Fatalf("ResolveBinary error: %v", err)
+	}
+	if ver != "0.167.2" || filepath.Base(filepath.Dir(path)) != "cli-0.167.2" {
+		t.Fatalf("expected newest stable 0.167.2, got ver=%q path=%q", ver, path)
+	}
+}
+
+func TestCatalogAndSessions(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("CODEX_HOME", home)
+
+	catalogPath := filepath.Join(home, "custom-models.json")
+	_ = os.WriteFile(catalogPath, []byte(`{"models":[{"slug":"gpt-6.2-sol","display_name":"GPT-6.2-Sol","context_window":400000,"supported_reasoning_levels":[{"effort":"high"},{"effort":"max"}]}]}`), 0o644)
+	_ = os.WriteFile(filepath.Join(home, "config.toml"), []byte("model = \"gpt-6.2-sol\"\nmodel_reasoning_effort = \"max\"\nmodel_provider = \"cpr\"\nmodel_catalog_json = \""+filepath.ToSlash(catalogPath)+"\"\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(home, "session_index.jsonl"), []byte(
+		`{"id":"tid-1","thread_name":"First","updated_at":"2026-11-27T08:00:00Z"}`+"\n"+
+			`{"id":"tid-2","thread_name":"Second","updated_at":"2026-11-27T09:00:00Z"}`+"\n",
+	), 0o644)
+
+	ad := New()
+	models, err := ad.ListModels(context.Background(), true)
+	if err != nil || len(models) != 1 || !models[0].IsDefault || models[0].DefaultReasoning != "max" {
+		t.Fatalf("unexpected models: %+v err=%v", models, err)
+	}
+
+	sessions, err := ad.DiscoverSessions(context.Background(), 10)
+	if err != nil || len(sessions) != 2 || sessions[0].SessionID != "tid-2" {
+		t.Fatalf("unexpected sessions: %+v err=%v", sessions, err)
+	}
+}
+
+func TestWatchRolloutTurn(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "rollout-2026-11-27-tid-watch.jsonl")
+	if err := os.WriteFile(p, []byte(`{"type":"session_meta","payload":{"id":"tid-watch"}}`+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	info, _ := os.Stat(p)
+
+	go func() {
+		time.Sleep(60 * time.Millisecond)
+		f, err := os.OpenFile(p, os.O_APPEND|os.O_WRONLY, 0o644)
+		if err != nil {
+			return
+		}
+		defer f.Close()
+		_, _ = f.WriteString(`{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"DONE_FROM_CODEX"}]}}` + "\n")
+		_, _ = f.WriteString(`{"type":"event_msg","payload":{"type":"task_complete"}}` + "\n")
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	var seen int
+	text, err := WatchRolloutTurn(ctx, p, info.Size(), "tid-watch", func(core.Event) { seen++ })
+	if err != nil {
+		t.Fatalf("WatchRolloutTurn error: %v", err)
+	}
+	if text != "DONE_FROM_CODEX" || seen == 0 {
+		t.Fatalf("unexpected result text=%q seen=%d", text, seen)
+	}
+}
+
+func TestParseExecEventLine(t *testing.T) {
+	var events []core.Event
+	emit := func(ev core.Event) { events = append(events, ev) }
+
+	sid, _, err := parseExecEventLine([]byte(`{"type":"thread.started","thread_id":"th-99"}`), "", emit)
+	if err != nil || sid != "th-99" {
+		t.Fatalf("expected th-99, got %q err=%v", sid, err)
+	}
+	_, msg, err := parseExecEventLine([]byte(`{"type":"item.completed","item":{"id":"i1","type":"agent_message","text":"All green"}}`), sid, emit)
+	if err != nil || msg != "All green" || len(events) != 2 {
+		t.Fatalf("unexpected parse: msg=%q events=%d err=%v", msg, len(events), err)
+	}
+}
+
+func TestReadRolloutHistory(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "rollout-2026-11-27-tid-h1.jsonl")
+	lines := `{"timestamp":"2026-11-27T10:00:00Z","type":"response_item","payload":{"type":"message","role":"developer","content":[{"type":"input_text","text":"sys"}]}}` + "\n" +
+		`{"timestamp":"2026-11-27T10:00:01Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"你好 Codex"}]}}` + "\n" +
+		`{"timestamp":"2026-11-27T10:00:02Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"你好，有什么可以帮你？"}]}}` + "\n"
+	_ = os.WriteFile(p, []byte(lines), 0o644)
+
+	msgs, err := readRolloutHistory(context.Background(), p, 20)
+	if err != nil || len(msgs) != 2 || msgs[0].Role != "user" || msgs[1].Text != "你好，有什么可以帮你？" {
+		t.Fatalf("unexpected rollout history: %+v err=%v", msgs, err)
+	}
+}
+
+func TestDiscoverSkipsArchivedAndGuardian(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("CODEX_HOME", home)
+
+	sessDir := filepath.Join(home, "sessions", "2026", "11", "27")
+	archDir := filepath.Join(home, "archived_sessions")
+	_ = os.MkdirAll(sessDir, 0o755)
+	_ = os.MkdirAll(archDir, 0o755)
+
+	_ = os.WriteFile(filepath.Join(home, "session_index.jsonl"), []byte(
+		`{"id":"tid-active","thread_name":"Active chat","updated_at":"2026-11-27T10:00:00Z"}`+"\n"+
+			`{"id":"tid-arch","thread_name":"Archived chat","updated_at":"2026-11-27T11:00:00Z"}`+"\n"+
+			`{"id":"tid-guard","thread_name":"Guardian review","updated_at":"2026-11-27T12:00:00Z"}`+"\n",
+	), 0o644)
+	_ = os.WriteFile(filepath.Join(sessDir, "rollout-2026-11-27T10-00-00-tid-active.jsonl"), []byte(
+		`{"type":"session_meta","payload":{"id":"tid-active","cwd":"E:\\work"}}`+"\n",
+	), 0o644)
+	_ = os.WriteFile(filepath.Join(sessDir, "rollout-2026-11-27T12-00-00-tid-guard.jsonl"), []byte(
+		`{"type":"session_meta","payload":{"id":"tid-guard","thread_source":"guardian_review","source":{"subagent":{"other":"guardian"}}}}`+"\n",
+	), 0o644)
+	_ = os.WriteFile(filepath.Join(archDir, "rollout-2026-11-27T11-00-00-tid-arch.jsonl"), []byte(
+		`{"type":"session_meta","payload":{"id":"tid-arch","cwd":"E:\\old"}}`+"\n",
+	), 0o644)
+
+	list, err := New().DiscoverSessions(context.Background(), 20)
+	if err != nil || len(list) != 1 || list[0].SessionID != "tid-active" || list[0].Title != "Active chat" || list[0].Cwd != `E:\work` {
+		t.Fatalf("expected only active non-guardian session, got %+v err=%v", list, err)
+	}
+}
+
+func TestDiscoverAndReadZstRollout(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("CODEX_HOME", home)
+
+	sessDir := filepath.Join(home, "sessions", "2026", "11", "15")
+	_ = os.MkdirAll(sessDir, 0o755)
+	_ = os.WriteFile(filepath.Join(home, "session_index.jsonl"), []byte(
+		`{"id":"tid-zst","thread_name":"整理 SDR 资料","updated_at":"2026-11-15T10:00:00Z"}`+"\n",
+	), 0o644)
+
+	raw := `{"type":"session_meta","payload":{"id":"tid-zst","cwd":"E:\\sdr"}}` + "\n" +
+		`{"timestamp":"2026-11-15T10:00:01Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"整理 SDR"}]}}` + "\n" +
+		`{"timestamp":"2026-11-15T10:00:02Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"已整理完成"}]}}` + "\n"
+	enc, _ := zstd.NewWriter(nil)
+	compressed := enc.EncodeAll([]byte(raw), nil)
+	_ = enc.Close()
+	_ = os.WriteFile(filepath.Join(sessDir, "rollout-2026-11-15T10-00-00-tid-zst.jsonl.zst"), compressed, 0o644)
+
+	ad := New()
+	list, err := ad.DiscoverSessions(context.Background(), 20)
+	if err != nil || len(list) != 1 || list[0].SessionID != "tid-zst" || list[0].Title != "整理 SDR 资料" {
+		t.Fatalf("expected zst session discovered, got %+v err=%v", list, err)
+	}
+	msgs, err := ad.LoadHistory(context.Background(), "tid-zst", 20)
+	if err != nil || len(msgs) != 2 || msgs[1].Text != "已整理完成" {
+		t.Fatalf("expected zst history loaded, got %+v err=%v", msgs, err)
+	}
+}
+
+func TestDiscoverSourceAndSubagents(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("CODEX_HOME", home)
+
+	sessDir := filepath.Join(home, "sessions", "2026", "11", "27")
+	_ = os.MkdirAll(sessDir, 0o755)
+	_ = os.WriteFile(filepath.Join(home, "session_index.jsonl"), []byte(
+		`{"id":"tid-parent","thread_name":"Desktop 主会话","updated_at":"2026-11-27T08:00:00Z"}`+"\n"+
+			`{"id":"tid-exec1","thread_name":"Exec 1","updated_at":"2026-11-27T10:00:00Z"}`+"\n"+
+			`{"id":"tid-exec2","thread_name":"Exec 2","updated_at":"2026-11-27T11:00:00Z"}`+"\n",
+	), 0o644)
+
+	pParent := filepath.Join(sessDir, "rollout-2026-11-27T08-00-00-tid-parent.jsonl")
+	pSub := filepath.Join(sessDir, "rollout-2026-11-27T08-30-00-tid-sub.jsonl")
+	pExec1 := filepath.Join(sessDir, "rollout-2026-11-27T10-00-00-tid-exec1.jsonl")
+	pExec2 := filepath.Join(sessDir, "rollout-2026-11-27T11-00-00-tid-exec2.jsonl")
+
+	_ = os.WriteFile(pParent, []byte(`{"type":"session_meta","payload":{"id":"tid-parent","cwd":"E:\\sdr","source":"vscode"}}`+"\n"), 0o644)
+	_ = os.WriteFile(pSub, []byte(`{"type":"session_meta","payload":{"id":"tid-sub","cwd":"E:\\sdr","source":{"subagent":{"thread_spawn":{"parent_thread_id":"tid-parent","agent_nickname":"Dewey","agent_path":"/root/researcher"}}}}}`+"\n"), 0o644)
+	_ = os.WriteFile(pExec1, []byte(`{"type":"session_meta","payload":{"id":"tid-exec1","cwd":"E:\\tmp","source":"exec"}}`+"\n"), 0o644)
+	_ = os.WriteFile(pExec2, []byte(`{"type":"session_meta","payload":{"id":"tid-exec2","cwd":"E:\\tmp","source":"exec"}}`+"\n"), 0o644)
+
+	tOld := time.Date(2026, 11, 27, 8, 0, 0, 0, time.UTC)
+	tNew := time.Date(2026, 11, 27, 11, 0, 0, 0, time.UTC)
+	_ = os.Chtimes(pParent, tOld, tOld)
+	_ = os.Chtimes(pExec1, tNew, tNew)
+	_ = os.Chtimes(pExec2, tNew.Add(time.Minute), tNew.Add(time.Minute))
+
+	// Even with limit=2 and newer exec runs, interactive vscode parent must be preserved with its nested subagent.
+	list, err := New().DiscoverSessions(context.Background(), 2)
+	if err != nil || len(list) != 2 {
+		t.Fatalf("expected 2 sessions (interactive + 1 exec), got %+v err=%v", list, err)
+	}
+	var foundParent *core.SessionInfo
+	for i := range list {
+		if list[i].SessionID == "tid-parent" {
+			foundParent = &list[i]
+		}
+	}
+	if foundParent == nil || foundParent.Source != "vscode" || len(foundParent.Subagents) != 1 ||
+		foundParent.Subagents[0].Title != "Dewey" || foundParent.Subagents[0].Role != "researcher" {
+		t.Fatalf("unexpected parent/subagent result: %+v", foundParent)
+	}
+}
+
+func TestDefaultWorkspaceAndCollectGeneratedImages(t *testing.T) {
+	home := t.TempDir()
+	_ = os.WriteFile(filepath.Join(home, "config.toml"), []byte("model = \"gpt-6.2-sol\"\n[desktop]\nprojectlessWorkspaceRoot = 'E:\\codex'\n"), 0o644)
+	if got := DefaultWorkspace(home); got != `E:\codex` {
+		t.Fatalf("expected E:\\codex, got %q", got)
+	}
+
+	sid := "tid-img"
+	imgDir := filepath.Join(home, "generated_images", sid)
+	_ = os.MkdirAll(imgDir, 0o755)
+	oldImg := filepath.Join(imgDir, "old.png")
+	_ = os.WriteFile(oldImg, []byte("old"), 0o644)
+	before := snapshotGeneratedImages(home, sid)
+
+	newImg := filepath.Join(imgDir, "diagram.png")
+	_ = os.WriteFile(newImg, []byte("pngdata"), 0o644)
+
+	ws := t.TempDir()
+	got := collectGeneratedImages(home, sid, before, nil, "", "", ws)
+	want := filepath.Join(ws, "generated_images", "diagram.png")
+	if len(got) != 1 || got[0] != want {
+		t.Fatalf("expected auto-collected into workspace/generated_images, got %+v", got)
+	}
+	data, err := os.ReadFile(want)
+	if err != nil || string(data) != "pngdata" {
+		t.Fatalf("expected copied image bytes, got %q err=%v", string(data), err)
+	}
+}
