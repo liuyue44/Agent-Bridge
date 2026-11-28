@@ -71,16 +71,39 @@
 
 ---
 
-## 快速构建与安装（Windows）
+## 快速安装（Windows）
 
-### 前置依赖
+### 前置要求
 
 - **Antigravity 2.0**（Windows 10/11）
-- **Node.js 20+**（用于打包 `web/` 单文件前端）
-- **Go 1.23+**（本机安装、WSL，或通过 `-RemoteHost` 指定远程 Linux 构建机）
 - 至少安装并登录以下任意一个本地代理 CLI：`codex`、`omp` 或 `pi`
 
-### 一键构建并安装到 Antigravity
+### 方式一：从 GitHub Releases 一键安装（推荐，无需 Go / Node.js）
+
+在 PowerShell 中执行以下命令，将自动下载最新 Release 插件包并安装/热更新到 `%USERPROFILE%\.gemini\config\plugins\antigravity-agent-bridge`：
+
+```powershell
+$dest = Join-Path $env:USERPROFILE ".gemini\config\plugins\antigravity-agent-bridge"
+$rel  = Invoke-RestMethod "https://api.github.com/repos/luzhouchao/Agent-Bridge/releases/latest"
+$zip  = $rel.assets | Where-Object { $_.name -like "*-windows-amd64.zip" } | Select-Object -First 1
+$tmp  = Join-Path $env:TEMP $zip.name
+Invoke-WebRequest -Uri $zip.browser_download_url -OutFile $tmp
+$exe  = Join-Path $dest "bin\agent-bridge.exe"
+if (Test-Path $exe) {
+    Remove-Item -Force "$exe.old" -ErrorAction SilentlyContinue
+    Move-Item -Force $exe "$exe.old"
+}
+New-Item -ItemType Directory -Force -Path $dest | Out-Null
+Expand-Archive -Path $tmp -DestinationPath $dest -Force
+Remove-Item -Force $tmp
+Write-Host "Installed Antigravity Agent Bridge $($rel.tag_name) to $dest"
+```
+
+也可以手动前往 [Releases](https://github.com/luzhouchao/Agent-Bridge/releases) 下载 `antigravity-agent-bridge-*-windows-amd64.zip`（附 `SHA256SUMS.txt`），解压到 `%USERPROFILE%\.gemini\config\plugins\antigravity-agent-bridge\`。
+
+### 方式二：从源码构建并安装
+
+额外需要 **Go 1.24+**（本机、WSL，或通过 `-RemoteHost` 指定远程 Linux 构建机）；如需修改前端则需要 **Node.js 20+**（仓库已包含预编译的 `internal/ui/dist/index.html`，仅改 Go 时可加 `-SkipWeb`）。
 
 ```powershell
 # 克隆仓库
