@@ -637,10 +637,12 @@ func readRolloutHistory(ctx context.Context, path string, limit int) ([]core.His
 			}
 			if json.Unmarshal(line, &rec) == nil && rec.Type == "response_item" {
 				var p struct {
-					Type    string `json:"type"`
-					Role    string `json:"role"`
-					Name    string `json:"name"`
-					Summary []struct {
+					Type      string          `json:"type"`
+					Role      string          `json:"role"`
+					Name      string          `json:"name"`
+					Arguments json.RawMessage `json:"arguments"`
+					Input     json.RawMessage `json:"input"`
+					Summary   []struct {
 						Text string `json:"text"`
 					} `json:"summary"`
 					Content []struct {
@@ -677,9 +679,13 @@ func readRolloutHistory(ctx context.Context, path string, limit int) ([]core.His
 								appendMsg(core.HistoryMessage{Role: p.Role, Text: text, Timestamp: rec.Timestamp})
 							}
 						}
-					case "function_call":
+					case "function_call", "custom_tool_call":
 						if p.Name != "" {
-							appendMsg(core.HistoryMessage{Role: "tool", ToolName: p.Name, Timestamp: rec.Timestamp})
+							detail := core.SummarizeToolArgs(p.Arguments)
+							if detail == "" {
+								detail = core.SummarizeToolArgs(p.Input)
+							}
+							appendMsg(core.HistoryMessage{Role: "tool", ToolName: p.Name, Text: detail, Timestamp: rec.Timestamp})
 						}
 					}
 				}

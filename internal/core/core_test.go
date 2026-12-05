@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
@@ -159,5 +160,20 @@ func TestStorePolicyAndSessionEventIsolation(t *testing.T) {
 	defer reloaded.Close()
 	if rp := reloaded.Policy(); rp.SoftWarnMB != 1024 || rp.HardLimitMB != 2048 {
 		t.Fatalf("expected persisted policy, got %+v", rp)
+	}
+}
+
+func TestSummarizeToolArgs(t *testing.T) {
+	if got := SummarizeToolArgs(json.RawMessage(`{"command":"python  scan.py\n--scan"}`)); got != "python scan.py --scan" {
+		t.Fatalf("object command summary mismatch: %q", got)
+	}
+	if got := SummarizeToolArgs(json.RawMessage(`"{\"cmd\":\"git status\",\"cwd\":\"e:/repo\"}"`)); got != "git status" {
+		t.Fatalf("encoded string summary mismatch: %q", got)
+	}
+	if got := SummarizeToolArgs(json.RawMessage(`{"file_path":"web/src/App.tsx"}`)); got != "web/src/App.tsx" {
+		t.Fatalf("file_path summary mismatch: %q", got)
+	}
+	if got := SummarizeToolArgs(json.RawMessage(`null`)); got != "" {
+		t.Fatalf("expected empty summary for null, got %q", got)
 	}
 }

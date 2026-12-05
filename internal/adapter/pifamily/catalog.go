@@ -329,10 +329,12 @@ func readSessionHistory(ctx context.Context, path string, limit int) ([]core.His
 						}
 					} else {
 						var blocks []struct {
-							Type     string `json:"type"`
-							Text     string `json:"text"`
-							Thinking string `json:"thinking"`
-							Name     string `json:"name"`
+							Type      string          `json:"type"`
+							Text      string          `json:"text"`
+							Thinking  string          `json:"thinking"`
+							Name      string          `json:"name"`
+							Arguments json.RawMessage `json:"arguments"`
+							Input     json.RawMessage `json:"input"`
 						}
 						if json.Unmarshal(rec.Message.Content, &blocks) == nil {
 							var textParts []string
@@ -344,7 +346,11 @@ func readSessionHistory(ctx context.Context, path string, limit int) ([]core.His
 									}
 								case "toolCall", "tool_use":
 									if blk.Name != "" {
-										appendMsg(core.HistoryMessage{Role: "tool", ToolName: blk.Name, Timestamp: rec.Timestamp})
+										detail := core.SummarizeToolArgs(blk.Arguments)
+										if detail == "" {
+											detail = core.SummarizeToolArgs(blk.Input)
+										}
+										appendMsg(core.HistoryMessage{Role: "tool", ToolName: blk.Name, Text: detail, Timestamp: rec.Timestamp})
 									}
 								case "", "text", "output_text", "input_text":
 									if t := strings.TrimSpace(blk.Text); t != "" {

@@ -20,7 +20,14 @@ import {
   IconSend,
   IconX,
 } from "@tabler/icons-react";
+import { Composer } from "./components/Composer";
 import { MarkdownView } from "./components/MarkdownView";
+import {
+  TraceBlock,
+  sameTraceBlock,
+  type TraceBlockData,
+  type TraceStep,
+} from "./components/TraceBlock";
 import { WorkersOverview } from "./components/WorkersOverview";
 import type {
   AgentHealth,
@@ -35,30 +42,17 @@ import type {
   TaskRecord,
 } from "./types";
 
-interface ToolItem {
-  id: string;
-  toolName: string;
-  done: boolean;
-  isError?: boolean;
-}
-
 type StreamBlock =
   | {
       id: string;
-      kind: "user" | "assistant" | "thinking" | "error";
+      kind: "user" | "assistant" | "error";
       title?: string;
       text: string;
       images?: string[];
       taskId?: string;
       timestamp: string;
     }
-  | {
-      id: string;
-      kind: "tool_group";
-      items: ToolItem[];
-      taskId?: string;
-      timestamp: string;
-    };
+  | TraceBlockData;
 
 // Keep the block key stable when later deltas advance the sequence.
 type StreamEvent = BridgeEvent & { firstSeq?: number };
@@ -86,36 +80,32 @@ function lastPathSegment(p?: string): string {
   return parts[parts.length - 1] || cleaned;
 }
 
-function pushTool(blocks: StreamBlock[], item: ToolItem, timestamp: string, taskId?: string) {
+function pushTraceStep(
+  blocks: StreamBlock[],
+  step: TraceStep,
+  timestamp: string,
+  taskId?: string,
+  mergeThinking = false
+) {
   const prev = blocks[blocks.length - 1];
-  if (prev && prev.kind === "tool_group") {
-    prev.items.push(item);
-  } else {
-    blocks.push({
-      id: `tg-${item.id}`,
-      kind: "tool_group",
-      items: [item],
-      taskId,
-      timestamp,
-    });
+  if (prev && prev.kind === "trace" && prev.taskId === taskId) {
+    if (mergeThinking && step.kind === "thinking") {
+      const tail = prev.steps[prev.steps.length - 1];
+      if (tail && tail.kind === "thinking") {
+        tail.text += step.text;
+        return;
+      }
+    }
+    prev.steps.push(step);
+    return;
   }
-}
-
-function summarizeTools(items: ToolItem[]): string {
-  const counts = new Map<string, number>();
-  let running = 0;
-  for (const it of items) {
-    if (!it.done) running++;
-    counts.set(it.toolName, (counts.get(it.toolName) || 0) + 1);
-  }
-  const names = [...counts.entries()]
-    .slice(0, 3)
-    .map(([name, c]) => (c > 1 ? `${name} ×${c}` : name))
-    .join("、");
-  if (running > 0) {
-    return `工具执行中（${running} 进行中 / 共 ${items.length} 次）：${names}`;
-  }
-  return `已完成 ${items.length} 次工具调用：${names}`;
+  blocks.push({
+    id: `tr-${step.id}`,
+    kind: "trace",
+    steps: [step],
+    taskId,
+    timestamp,
+  });
 }
 
 function appendEvents(prev: Record<string, StreamEvent[]>, events: BridgeEvent[]) {
@@ -152,16 +142,29 @@ function foldEventsToBlocks(
   for (let i = 0; i < history.length; i++) {
     const h = history[i];
     if (h.role === "thinking") {
-      blocks.push({
-        id: `hist-th-${i}`,
-        kind: "thinking",
-        text: h.text,
-        timestamp: h.timestamp || "",
-      });
-    } else if (h.role === "tool") {
-      pushTool(
+      const trimmed = (h.text || "").trim();
+      if (!trimmed) continue;
+      pushTraceStep(
         blocks,
-        { id: `hist-t-${i}`, toolName: h.toolName || "tool", done: true },
+        {
+          id: `hist-th-${i}`,
+          kind: "thinking",
+          text: trimmed,
+          timestamp: h.timestamp || "",
+        },
+        h.timestamp || ""
+      );
+    } else if (h.role === "tool") {
+      pushTraceStep(
+        blocks,
+        {
+          id: `hist-t-${i}`,
+          kind: "tool",
+          toolName: h.toolName || "tool",
+          detail: h.text || undefined,
+          done: true,
+          timestamp: h.timestamp || "",
+        },
         h.timestamp || ""
       );
     } else {
@@ -188,19 +191,25 @@ function foldEventsToBlocks(
     } else if (ev.kind === "thinking") {
       if (!ev.text) continue;
       const prev = blocks[blocks.length - 1];
-      if (prev && prev.kind === "thinking" && prev.taskId === ev.taskId) {
-        prev.text += ev.text;
-      } else {
-        const trimmed = ev.text.trimStart();
-        if (!trimmed) continue;
-        blocks.push({
+      const canMerge =
+        prev &&
+        prev.kind === "trace" &&
+        prev.taskId === ev.taskId &&
+        prev.steps[prev.steps.length - 1]?.kind === "thinking";
+      const text = canMerge ? ev.text : ev.text.trimStart();
+      if (!text) continue;
+      pushTraceStep(
+        blocks,
+        {
           id: `th-${ev.firstSeq ?? ev.seq}`,
           kind: "thinking",
-          text: trimmed,
-          taskId: ev.taskId,
+          text,
           timestamp: ev.timestamp,
-        });
-      }
+        },
+        ev.timestamp,
+        ev.taskId,
+        true
+      );
     } else if (ev.kind === "delta") {
       const prev = blocks[blocks.length - 1];
       if (prev && prev.kind === "assistant" && prev.taskId === ev.taskId) {
@@ -228,9 +237,16 @@ function foldEventsToBlocks(
         });
       }
     } else if (ev.kind === "tool_start") {
-      pushTool(
+      pushTraceStep(
         blocks,
-        { id: ev.toolCallId || `s-${ev.seq}`, toolName: ev.toolName || "tool", done: false },
+        {
+          id: ev.toolCallId || `s-${ev.seq}`,
+          kind: "tool",
+          toolName: ev.toolName || "tool",
+          detail: ev.text || undefined,
+          done: false,
+          timestamp: ev.timestamp,
+        },
         ev.timestamp,
         ev.taskId
       );
@@ -238,24 +254,29 @@ function foldEventsToBlocks(
       let updated = false;
       for (let bi = blocks.length - 1; bi >= 0 && !updated; bi--) {
         const blk = blocks[bi];
-        if (blk.kind !== "tool_group") continue;
-        const match = [...blk.items]
-          .reverse()
-          .find((it) => !it.done && (!ev.toolCallId || it.id === ev.toolCallId));
-        if (match) {
-          match.done = true;
-          match.isError = ev.isError;
-          updated = true;
+        if (blk.kind !== "trace") continue;
+        for (let si = blk.steps.length - 1; si >= 0; si--) {
+          const st = blk.steps[si];
+          if (st.kind === "tool" && !st.done && (!ev.toolCallId || st.id === ev.toolCallId)) {
+            st.done = true;
+            st.isError = ev.isError;
+            if (!st.detail && ev.text) st.detail = ev.text;
+            updated = true;
+            break;
+          }
         }
       }
       if (!updated) {
-        pushTool(
+        pushTraceStep(
           blocks,
           {
             id: ev.toolCallId || `e-${ev.seq}`,
+            kind: "tool",
             toolName: ev.toolName || "tool",
+            detail: ev.text || undefined,
             done: true,
             isError: ev.isError,
+            timestamp: ev.timestamp,
           },
           ev.timestamp,
           ev.taskId
@@ -329,56 +350,25 @@ interface TimelineActions {
 }
 
 function sameBlock(a: StreamBlock, b: StreamBlock): boolean {
-  if (a.kind === "tool_group" && b.kind === "tool_group") {
-    return a.items.length === b.items.length && a.items.every((item, i) => {
-      const other = b.items[i];
-      return item.id === other.id && item.toolName === other.toolName &&
-        item.done === other.done && item.isError === other.isError;
-    });
+  if (a.kind === "trace" && b.kind === "trace") {
+    return sameTraceBlock(a, b);
   }
-  return a.kind !== "tool_group" && b.kind !== "tool_group" && a.kind === b.kind &&
+  return a.kind !== "trace" && b.kind !== "trace" && a.kind === b.kind &&
     a.title === b.title && a.text === b.text && a.timestamp === b.timestamp && a.images === b.images;
 }
 
 const MessageBlock = React.memo(function MessageBlock({
-  block: b, agent, onOpenLink, copyText, flash, onSendBack,
-}: TimelineActions & { block: StreamBlock; agent: AgentKind }) {
-  if (b.kind === "thinking") {
+  block: b, agent, isLiveTail, onOpenLink, copyText, flash, onSendBack,
+}: TimelineActions & { block: StreamBlock; agent: AgentKind; isLiveTail?: boolean }) {
+  if (b.kind === "trace") {
     return (
-      <details className="thinking-box">
-        <summary>思考过程 · {b.text.length} 字</summary>
-        <div className="thinking-body">
-          <MarkdownView text={b.text} onOpenLink={onOpenLink} onCopyText={copyText} />
-        </div>
-      </details>
-    );
-  }
-  if (b.kind === "tool_group") {
-    const hasRunning = b.items.some((x) => !x.done);
-    const hasErr = b.items.some((x) => x.isError);
-    return (
-      <details className="tool-group">
-        <summary>
-          <span
-            className={`dot ${hasRunning ? "running" : hasErr ? "failed" : "completed"}`}
-          />
-          <span>{summarizeTools(b.items)}</span>
-        </summary>
-        <div className="tool-group-list">
-          {b.items.map((it) => (
-            <span key={it.id} className="tool-chip">
-              <span
-                className={`dot ${
-                  !it.done ? "running" : it.isError ? "failed" : "completed"
-                }`}
-              />
-              <span>
-                {it.toolName} {!it.done ? "执行中" : it.isError ? "失败" : "完成"}
-              </span>
-            </span>
-          ))}
-        </div>
-      </details>
+      <TraceBlock
+        block={b}
+        isLiveTail={isLiveTail}
+        onOpenLink={onOpenLink}
+        onCopyText={copyText}
+        flash={flash}
+      />
     );
   }
   if (b.kind === "user") {
@@ -470,9 +460,10 @@ const MessageBlock = React.memo(function MessageBlock({
     </div>
   );
 }, (prev, next) =>
-  prev.agent === next.agent && prev.onOpenLink === next.onOpenLink &&
-  prev.copyText === next.copyText && prev.flash === next.flash &&
-  prev.onSendBack === next.onSendBack && sameBlock(prev.block, next.block)
+  prev.agent === next.agent && prev.isLiveTail === next.isLiveTail &&
+  prev.onOpenLink === next.onOpenLink && prev.copyText === next.copyText &&
+  prev.flash === next.flash && prev.onSendBack === next.onSendBack &&
+  sameBlock(prev.block, next.block)
 );
 
 const TIMELINE_PAGE_SIZE = 60;
@@ -484,13 +475,24 @@ function ChatTimeline({
   const timelineRef = useRef<HTMLDivElement>(null);
   const stickBottomRef = useRef(true);
   const remaining = Math.max(0, blocks.length - visibleCount);
+  const visibleBlocks = blocks.slice(remaining);
+  const tailBlock = visibleBlocks[visibleBlocks.length - 1];
+  const tailStep =
+    tailBlock?.kind === "trace" ? tailBlock.steps[tailBlock.steps.length - 1] : undefined;
+  const tailSignal =
+    tailBlock?.kind === "trace"
+      ? `${tailBlock.steps.length}:${
+          tailStep?.kind === "thinking" ? tailStep.text.length : tailStep?.done ? "1" : "0"
+        }`
+      : tailBlock?.text?.length ?? 0;
 
   useEffect(() => {
     const el = timelineRef.current;
     if (el && stickBottomRef.current) el.scrollTop = el.scrollHeight;
-  }, [blocks.length, session.status, session.lastActivity]);
+  }, [blocks.length, tailSignal, session.status, session.lastActivity]);
 
   const isRunning = session.status === "running" || session.status === "queued";
+  const hasLiveTrace = isRunning && tailBlock?.kind === "trace";
 
   return (
     <div
@@ -524,10 +526,16 @@ function ChatTimeline({
               加载更早消息（剩余 {remaining} 条）
             </button>
           )}
-          {blocks.slice(remaining).map((block) => (
-            <MessageBlock key={block.id} block={block} agent={session.agent} {...actions} />
+          {visibleBlocks.map((block, idx) => (
+            <MessageBlock
+              key={block.id}
+              block={block}
+              agent={session.agent}
+              isLiveTail={isRunning && idx === visibleBlocks.length - 1}
+              {...actions}
+            />
           ))}
-          {isRunning && (
+          {isRunning && !hasLiveTrace && (
             <div className="live-activity-bar">
               <span className="dot running" />
               <span>{session.lastActivity || "正在思考并执行中…"}</span>
@@ -933,7 +941,10 @@ export function AppView() {
 
   const effortsFor = useCallback(
     (agent: AgentKind, modelSelector: string) => {
-      const m = (modelsByAgent[agent] || []).find((x) => x.selector === modelSelector || x.id === modelSelector);
+      const list = modelsByAgent[agent] || [];
+      const m = modelSelector
+        ? list.find((x) => x.selector === modelSelector || x.id === modelSelector)
+        : list.find((x) => x.isDefault);
       if (m?.reasoningLevels && m.reasoningLevels.length > 0) return m.reasoningLevels;
       return DEFAULT_EFFORTS[agent];
     },
@@ -1331,6 +1342,15 @@ export function AppView() {
 
       {/* Main Content */}
       <div className="body">
+        {/* Session Drawer Backdrop */}
+        {drawerOpen && (
+          <div
+            className="drawer-backdrop"
+            aria-hidden="true"
+            onClick={() => setDrawerOpen(false)}
+          />
+        )}
+
         {/* Session Drawer / Sidebar: Select Agent First, Then Compact Session Rows */}
         <aside className={`sidebar ${drawerOpen ? "drawer-open" : ""}`}>
           <div className="sidebar-top">
@@ -1524,92 +1544,27 @@ export function AppView() {
                 onSendBack={canMessageHost ? sendBackBlock : undefined}
               />
 
-              {/* Bottom Composer */}
-              <div className="composer">
-                <div className="control-row">
-                  <select
-                    className="select"
-                    style={{ flex: "1 1 140px" }}
-                    value={selectedModel}
-                    onChange={(e) => setSelectedModel(e.target.value)}
-                    title="模型（留空沿用 Agent 默认）"
-                  >
-                    <option value="">默认模型</option>
-                    {currentAgentModels.map((m) => (
-                      <option key={m.selector} value={m.selector}>
-                        {m.provider ? `[${m.provider}] ` : ""}
-                        {m.displayName || m.id}
-                        {m.isDefault ? " (默认)" : ""}
-                      </option>
-                    ))}
-                    {selectedModel && !currentAgentModels.some((m) => m.selector === selectedModel) && (
-                      <option value={selectedModel}>{selectedModel}</option>
-                    )}
-                  </select>
-
-                  <select
-                    className="select"
-                    value={selectedEffort}
-                    onChange={(e) => setSelectedEffort(e.target.value)}
-                    title="思考强度"
-                  >
-                    <option value="">默认思考</option>
-                    {effortsFor(activeSession.agent, selectedModel).map((lv) => (
-                      <option key={lv} value={lv}>
-                        {lv}
-                      </option>
-                    ))}
-                  </select>
-
-                  <select
-                    className="select"
-                    value={sandbox}
-                    onChange={(e) => setSandbox(e.target.value as any)}
-                    title="沙箱权限"
-                  >
-                    <option value="read-only">read-only</option>
-                    <option value="workspace-write">workspace-write</option>
-                  </select>
-                </div>
-
-                <textarea
-                  className="textarea"
-                  placeholder={`向 ${shortLabel(activeSession)} 发送指令… (Ctrl+Enter 发送)`}
-                  value={draft}
-                  onChange={(e) => setDraft(e.target.value)}
-                  onKeyDown={(e) => {
-                    if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
-                      e.preventDefault();
-                      void handleSend();
-                    }
-                  }}
-                />
-
-                <div className="composer-foot">
-                  <div className="control-row">
-                    {activeSession.agent !== "codex" && (
-                      <select
-                        className="select"
-                        value={deliverMode}
-                        onChange={(e) => setDeliverMode(e.target.value as any)}
-                      >
-                        <option value="">标准发送</option>
-                        <option value="steer">steer (中途纠偏)</option>
-                        <option value="followUp">followUp (排队追加)</option>
-                      </select>
-                    )}
-                  </div>
-                  <button
-                    type="button"
-                    className="btn primary"
-                    disabled={busyAction || !draft.trim()}
-                    onClick={handleSend}
-                  >
-                    <IconSend size={14} stroke={1.8} />
-                    <span>发送</span>
-                  </button>
-                </div>
-              </div>
+              {/* Bottom Composer (VS Code Codex style) */}
+              <Composer
+                agent={activeSession.agent}
+                sessionLabel={shortLabel(activeSession)}
+                isRunning={activeSession.status === "running" || activeSession.status === "queued"}
+                busy={busyAction}
+                draft={draft}
+                onDraftChange={setDraft}
+                models={currentAgentModels}
+                selectedModel={selectedModel}
+                onSelectModel={setSelectedModel}
+                efforts={effortsFor(activeSession.agent, selectedModel)}
+                selectedEffort={selectedEffort}
+                onSelectEffort={setSelectedEffort}
+                sandbox={sandbox}
+                onSelectSandbox={setSandbox}
+                deliverMode={deliverMode}
+                onSelectDeliverMode={setDeliverMode}
+                onSend={() => void handleSend()}
+                onAbort={() => void handleAbortSession(activeSession)}
+              />
             </>
           ) : (
             <div className="empty-state">

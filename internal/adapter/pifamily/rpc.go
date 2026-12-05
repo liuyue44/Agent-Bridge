@@ -213,6 +213,9 @@ func parseRPCEvent(line []byte, sessionID string) (*core.Event, string, bool, er
 		ToolName              string          `json:"toolName"`
 		Name                  string          `json:"name"`
 		ToolCallID            string          `json:"toolCallId"`
+		Args                  json.RawMessage `json:"args"`
+		Arguments             json.RawMessage `json:"arguments"`
+		Input                 json.RawMessage `json:"input"`
 		IsError               bool            `json:"isError"`
 		Error                 string          `json:"error"`
 		Delta                 string          `json:"delta"`
@@ -254,7 +257,14 @@ func parseRPCEvent(line []byte, sessionID string) (*core.Event, string, bool, er
 		if name == "" {
 			name = raw.Name
 		}
-		return &core.Event{Kind: core.EventToolStart, SessionID: sessionID, ToolName: name, ToolCallID: raw.ToolCallID}, "", false, nil
+		detail := core.SummarizeToolArgs(raw.Args)
+		if detail == "" {
+			detail = core.SummarizeToolArgs(raw.Arguments)
+		}
+		if detail == "" {
+			detail = core.SummarizeToolArgs(raw.Input)
+		}
+		return &core.Event{Kind: core.EventToolStart, SessionID: sessionID, ToolName: name, ToolCallID: raw.ToolCallID, Text: detail}, "", false, nil
 
 	case "tool_execution_end":
 		name := raw.ToolName

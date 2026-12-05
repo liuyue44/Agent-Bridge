@@ -18,7 +18,7 @@
 - **零轮询异步唤醒**：派发任务返回 `waitCommand`，通过 `agent-bridge.exe wait [--mode all|any] <task_id...>` 在 Named Pipe 上阻塞等待，任务结束立即唤醒主控继续后续步骤。
 - **毫秒级首屏与高密度右侧看板**：
   - 启动后台异步预热健康状态、模型目录（5 分钟 TTL 缓存）与 Codex `(path, mtime, size)` 增量元数据缓存，避免打开面板阻塞；
-  - 看板采用 Obsidian Slate 暗色控制台风格，支持 GFM Markdown 渲染（表格、代码块、外链）、连续工具调用折叠、60ms 流式合帧、`React.memo` 历史气泡隔离与 60 块分页窗口；
+  - 看板采用原生插件风格 Obsidian 控制台设计（适配深/浅宿主主题），支持插件式思考与工具调用轨迹时间轴（含命令/文件路径摘要）、VS Code 风格底部输入卡片、GFM Markdown 渲染、60ms 流式合帧、`React.memo` 历史气泡隔离与 60 块分页窗口；
   - 全部复制按钮（会话 ID、回复、代码块、图片路径）通过 Go 原生 Win32 剪贴板 API 写入系统剪贴板，不受沙盒 iframe 限制。
 
 ---
