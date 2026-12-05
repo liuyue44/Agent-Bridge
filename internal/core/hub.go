@@ -71,11 +71,15 @@ func (h *Hub) DispatchAsync(req DispatchRequest) (*TaskRecord, error) {
 		}
 	}
 
+	isNewPluginSession := req.SessionID == "" && !req.Resume && !req.AttachHot
 	tempSessID := req.SessionID
 	if tempSessID == "" {
 		tempSessID = "pending-" + req.TaskID
 	}
 	sessKey := MakeSessionKey(req.Agent, tempSessID)
+	if isNewPluginSession {
+		h.Store.MarkOwned(sessKey)
+	}
 	mode := ModeManaged
 	if req.AttachHot && req.SessionID != "" {
 		mode = ModeHot
@@ -390,14 +394,70 @@ func (h *Hub) ControlSession(ctx context.Context, agent AgentKind, sessionID str
 	}
 	if act.Action == "set_model" {
 		h.Store.UpsertSession(SessionInfo{
-			Key:      MakeSessionKey(agent, sessionID),
-			Agent:    agent,
+			Key:       MakeSessionKey(agent, sessionID),
+			Agent:     agent,
 			SessionID: sessionID,
-			Model:    act.Model,
-			Thinking: act.Reasoning,
+			Model:     act.Model,
+			Thinking:  act.Reasoning,
 		})
 	}
 	return nil
+}
+
+// DeleteSession permanently deletes a conversation that was launched by this plugin.
+// Native sessions created outside the plugin (e.g. Codex Desktop or terminal Pi/OMP) are strictly rejected.
+func (h *Hub) DeleteSession(ctx context.Context, agent AgentKind, sessionID string) error {
+	if agent == "" || sessionID == "" {
+		return fmt.Errorf("agent and sessionId are required")
+	}
+	key := MakeSessionKey(agent, sessionID)
+	if !h.Store.IsPluginOwned(key) {
+		return fmt.Errorf("只能删除由 Agent Bridge 插件拉起的对话 (%s)", key)
+	}
+
+	sess, _ := h.Store.GetSession(key)
+	if sess.ActiveTask != "" {
+		_ = h.AbortTask(sess.ActiveTask)
+	}
+	for _, t := range h.Store.ListTasks(0) {
+		if t.SessionKey == key && !isTerminal(t.Status) {
+			_ = h.AbortTask(t.ID)
+		}
+	}
+
+	if ad, err := h.Registry.Get(agent); err == nil {
+		if del, ok := ad.(SessionDeleter); ok {
+			if err := del.DeleteSession(ctx, sessionID, sess.SessionFile); err != nil {
+				return err
+			}
+		}
+	}
+	h.Store.DeleteSession(key)
+	return nil
+}
+
+func (h *Hub) DeleteSessions(ctx context.Context, keys []SessionKey) ([]SessionKey, map[SessionKey]string) {
+	var deleted []SessionKey
+	var failed map[SessionKey]string
+	for _, k := range keys {
+		agentStr, sid, ok := strings.Cut(string(k), ":")
+		if !ok || agentStr == "" || sid == "" {
+			if failed == nil {
+				failed = make(map[SessionKey]string)
+			}
+			failed[k] = "invalid session key"
+			continue
+		}
+		if err := h.DeleteSession(ctx, AgentKind(agentStr), sid); err != nil {
+			if failed == nil {
+				failed = make(map[SessionKey]string)
+			}
+			failed[k] = err.Error()
+			continue
+		}
+		deleted = append(deleted, k)
+	}
+	return deleted, failed
 }
 
 // RefreshSessions merges live managed/hot sessions with discovered history from adapters.

@@ -49,6 +49,7 @@ type Adapter struct {
 var (
 	_ core.Adapter         = (*Adapter)(nil)
 	_ core.MetricsProvider = (*Adapter)(nil)
+	_ core.SessionDeleter  = (*Adapter)(nil)
 )
 
 func New(profile Profile, hot core.HotBridge) *Adapter {
@@ -401,6 +402,40 @@ func (a *Adapter) Close() error {
 	a.mu.Unlock()
 	for _, s := range sessions {
 		_ = s.Close()
+	}
+	return nil
+}
+
+// DeleteSession closes any live managed RPC process and removes the session .jsonl file
+// strictly within this agent's sessions directory.
+func (a *Adapter) DeleteSession(ctx context.Context, sessionID string, sessionFile string) error {
+	_ = a.Control(ctx, sessionID, core.ControlAction{Action: "close"})
+	a.mu.Lock()
+	cached := a.fileCache[sessionID]
+	delete(a.fileCache, sessionID)
+	a.mu.Unlock()
+
+	target := sessionFile
+	if target == "" {
+		target = cached
+	}
+	if target == "" && !strings.HasPrefix(sessionID, "pending-") {
+		resolved := a.resolveSessionTarget(ctx, sessionID)
+		if resolved != sessionID {
+			target = resolved
+		}
+	}
+	if target == "" || a.profile.SessionsDir == "" {
+		return nil
+	}
+	cleanRoot := filepath.Clean(a.profile.SessionsDir)
+	cleanTarget := filepath.Clean(target)
+	rel, err := filepath.Rel(cleanRoot, cleanTarget)
+	if err != nil || rel == "." || strings.HasPrefix(rel, "..") || !strings.HasSuffix(strings.ToLower(cleanTarget), ".jsonl") {
+		return fmt.Errorf("refusing to delete file outside %s sessions dir", a.profile.Kind)
+	}
+	if err := os.Remove(cleanTarget); err != nil && !os.IsNotExist(err) {
+		return err
 	}
 	return nil
 }

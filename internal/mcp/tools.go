@@ -481,16 +481,17 @@ func RegisterBridgeTools(s *Server, hub *core.Hub) {
 		InputSchema: map[string]any{"type": "object"},
 		Handler: func(ctx context.Context, raw json.RawMessage) (*ToolResult, error) {
 			var in struct {
-				Action      string         `json:"action"`
-				TaskID      string         `json:"taskId"`
-				Agent       core.AgentKind `json:"agent"`
-				SessionID   string         `json:"sessionId"`
-				Alias       string         `json:"alias"`
-				Message     string         `json:"message"`
-				Model       string         `json:"model"`
-				Reasoning   string         `json:"reasoning"`
-				SoftWarnMB  int            `json:"softWarnMb"`
-				HardLimitMB int            `json:"hardLimitMb"`
+				Action      string            `json:"action"`
+				TaskID      string            `json:"taskId"`
+				Agent       core.AgentKind    `json:"agent"`
+				SessionID   string            `json:"sessionId"`
+				SessionKeys []core.SessionKey `json:"sessionKeys"`
+				Alias       string            `json:"alias"`
+				Message     string            `json:"message"`
+				Model       string            `json:"model"`
+				Reasoning   string            `json:"reasoning"`
+				SoftWarnMB  int               `json:"softWarnMb"`
+				HardLimitMB int               `json:"hardLimitMb"`
 			}
 			if err := json.Unmarshal(raw, &in); err != nil {
 				return nil, err
@@ -500,6 +501,16 @@ func RegisterBridgeTools(s *Server, hub *core.Hub) {
 					return nil, err
 				}
 				return TextResult("ok", map[string]any{"ok": true}), nil
+			}
+			if in.Action == "delete" {
+				if err := hub.DeleteSession(ctx, in.Agent, in.SessionID); err != nil {
+					return nil, err
+				}
+				return TextResult("ok", map[string]any{"ok": true, "deleted": []core.SessionKey{core.MakeSessionKey(in.Agent, in.SessionID)}}), nil
+			}
+			if in.Action == "delete_batch" {
+				deleted, failed := hub.DeleteSessions(ctx, in.SessionKeys)
+				return TextResult("ok", map[string]any{"ok": len(failed) == 0, "deleted": deleted, "failed": failed}), nil
 			}
 			if in.Action == "abort_all" {
 				n := hub.AbortAll()

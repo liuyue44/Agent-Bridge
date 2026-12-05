@@ -24,6 +24,7 @@ const (
 
 type persistedState struct {
 	Aliases map[SessionKey]string `json:"aliases"`
+	Owned   []SessionKey          `json:"owned,omitempty"`
 	Tasks   []*TaskRecord         `json:"tasks"`
 	Policy  *ResourcePolicy       `json:"policy,omitempty"`
 }
@@ -35,6 +36,7 @@ type Store struct {
 	dataDir      string
 	sessions     map[SessionKey]*SessionInfo
 	aliases      map[SessionKey]string
+	owned        map[SessionKey]bool
 	tasks        map[string]*TaskRecord
 	events       []Event
 	sessEvents   map[SessionKey][]Event
@@ -55,6 +57,7 @@ func NewStore(dataDir string) *Store {
 		dataDir:      dataDir,
 		sessions:     make(map[SessionKey]*SessionInfo),
 		aliases:      make(map[SessionKey]string),
+		owned:        make(map[SessionKey]bool),
 		tasks:        make(map[string]*TaskRecord),
 		sessEvents:   make(map[SessionKey][]Event),
 		policy:       ResourcePolicy{SoftWarnMB: 1536, HardLimitMB: 0},
@@ -206,6 +209,99 @@ func (s *Store) LatestSeq() int64 {
 	return s.nextSeq
 }
 
+func (s *Store) MarkOwned(key SessionKey) {
+	if key == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.owned[key] {
+		s.owned[key] = true
+		if sess := s.sessions[key]; sess != nil {
+			sess.PluginOwned = s.isOwnedLocked(key, sess)
+		}
+		s.stateChangedLocked()
+		s.scheduleSaveLocked()
+	}
+}
+
+func (s *Store) IsPluginOwned(key SessionKey) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.isOwnedLocked(key, s.sessions[key])
+}
+
+func isExternalCodexOriginator(originator string) bool {
+	if originator == "" {
+		return false
+	}
+	return originator != "codex_vscode" && originator != "codex_exec"
+}
+
+func (s *Store) isOwnedLocked(key SessionKey, sess *SessionInfo) bool {
+	if key == "" {
+		return false
+	}
+	agent, _, _ := strings.Cut(string(key), ":")
+	if AgentKind(agent) == AgentCodex && sess != nil && isExternalCodexOriginator(sess.Originator) {
+		return false
+	}
+	if s.owned[key] {
+		return true
+	}
+	// Backwards compatibility for pre-existing plugin-launched sessions in bridge-state.json:
+	// require at least one managed task and no hot-attach history.
+	hasManaged := false
+	for _, t := range s.tasks {
+		if t.SessionKey != key {
+			continue
+		}
+		if t.Mode == ModeHot {
+			return false
+		}
+		if t.Mode == ModeManaged {
+			hasManaged = true
+		}
+	}
+	return hasManaged
+}
+
+func (s *Store) DeleteSession(key SessionKey) bool {
+	if key == "" {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	changed := false
+	if _, ok := s.sessions[key]; ok {
+		delete(s.sessions, key)
+		changed = true
+	}
+	if _, ok := s.aliases[key]; ok {
+		delete(s.aliases, key)
+		changed = true
+	}
+	if _, ok := s.owned[key]; ok {
+		delete(s.owned, key)
+		changed = true
+	}
+	if _, ok := s.sessEvents[key]; ok {
+		delete(s.sessEvents, key)
+		changed = true
+	}
+	for id, t := range s.tasks {
+		if t.SessionKey == key {
+			delete(s.tasks, id)
+			changed = true
+		}
+	}
+	if changed {
+		s.stateChangedLocked()
+		s.scheduleSaveLocked()
+	}
+	return changed
+}
+
 func (s *Store) MigrateSession(oldKey, newKey SessionKey) {
 	if oldKey == "" || newKey == "" || oldKey == newKey {
 		return
@@ -217,6 +313,11 @@ func (s *Store) MigrateSession(oldKey, newKey SessionKey) {
 			s.aliases[newKey] = alias
 		}
 		delete(s.aliases, oldKey)
+		s.scheduleSaveLocked()
+	}
+	if s.owned[oldKey] {
+		s.owned[newKey] = true
+		delete(s.owned, oldKey)
 		s.scheduleSaveLocked()
 	}
 	delete(s.sessions, oldKey)
@@ -286,6 +387,9 @@ func (s *Store) upsertSession(info SessionInfo, discovered bool) SessionInfo {
 		if info.Source == "" {
 			info.Source = existing.Source
 		}
+		if info.Originator == "" {
+			info.Originator = existing.Originator
+		}
 		if info.LastActivity == "" {
 			info.LastActivity = existing.LastActivity
 		}
@@ -313,6 +417,7 @@ func (s *Store) upsertSession(info SessionInfo, discovered bool) SessionInfo {
 			}
 		}
 	}
+	info.PluginOwned = s.isOwnedLocked(info.Key, &info)
 	if existing == nil || !sessionsEqual(*existing, info) {
 		s.sessions[info.Key] = &info
 		if !keepSession(info) {
@@ -330,6 +435,7 @@ func sessionsEqual(a, b SessionInfo) bool {
 		a.Alias != b.Alias || a.Title != b.Title || a.Mode != b.Mode ||
 		a.Status != b.Status || a.Cwd != b.Cwd || a.Model != b.Model ||
 		a.Thinking != b.Thinking || a.SessionFile != b.SessionFile || a.Source != b.Source ||
+		a.Originator != b.Originator || a.PluginOwned != b.PluginOwned ||
 		a.ActiveTask != b.ActiveTask || a.LastActivity != b.LastActivity ||
 		a.MemoryMB != b.MemoryMB || a.PeakMemoryMB != b.PeakMemoryMB ||
 		a.MemoryLimitMB != b.MemoryLimitMB || a.ActiveProcs != b.ActiveProcs ||
@@ -383,7 +489,9 @@ func (s *Store) listSessionsLocked(agent AgentKind) []SessionInfo {
 		if agent != "" && sess.Agent != agent {
 			continue
 		}
-		out = append(out, *sess)
+		cp := *sess
+		cp.PluginOwned = s.isOwnedLocked(cp.Key, &cp)
+		out = append(out, cp)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].UpdatedAt.After(out[j].UpdatedAt) })
 	return out
@@ -546,6 +654,11 @@ func (s *Store) load() {
 	for k, v := range st.Aliases {
 		s.aliases[k] = v
 	}
+	for _, k := range st.Owned {
+		if k != "" {
+			s.owned[k] = true
+		}
+	}
 	if st.Policy != nil {
 		s.policy = *st.Policy
 	}
@@ -609,8 +722,16 @@ func (s *Store) save() error {
 	default:
 	}
 	pol := s.policy
+	owned := make([]SessionKey, 0, len(s.owned))
+	for k, v := range s.owned {
+		if v {
+			owned = append(owned, k)
+		}
+	}
+	sort.Slice(owned, func(i, j int) bool { return owned[i] < owned[j] })
 	st := persistedState{
 		Aliases: maps.Clone(s.aliases),
+		Owned:   owned,
 		Tasks:   make([]*TaskRecord, 0, len(s.tasks)),
 		Policy:  &pol,
 	}

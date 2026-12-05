@@ -247,6 +247,16 @@ textarea:focus-visible {
   border-color: transparent;
 }
 
+.btn.danger-ghost {
+  color: var(--fg-3);
+}
+
+.btn.danger-ghost:hover:not(:disabled) {
+  background: rgba(244, 63, 94, 0.12);
+  color: var(--err);
+  border-color: rgba(244, 63, 94, 0.28);
+}
+
 .btn.active-toggle {
   background: var(--accent-soft);
   border-color: var(--accent-border);

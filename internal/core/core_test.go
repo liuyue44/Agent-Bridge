@@ -177,3 +177,101 @@ func TestSummarizeToolArgs(t *testing.T) {
 		t.Fatalf("expected empty summary for null, got %q", got)
 	}
 }
+
+type fakeDeleterAdapter struct {
+	kind    AgentKind
+	deleted []string
+}
+
+func (f *fakeDeleterAdapter) Kind() AgentKind                                    { return f.kind }
+func (f *fakeDeleterAdapter) DisplayName() string                                { return string(f.kind) }
+func (f *fakeDeleterAdapter) CheckHealth(context.Context) (string, string, error) { return "1.0", "", nil }
+func (f *fakeDeleterAdapter) ListModels(context.Context, bool) ([]ModelInfo, error) {
+	return nil, nil
+}
+func (f *fakeDeleterAdapter) DiscoverSessions(context.Context, int) ([]SessionInfo, error) {
+	return nil, nil
+}
+func (f *fakeDeleterAdapter) Dispatch(context.Context, DispatchRequest, EmitFunc) (string, string, error) {
+	return "", "", nil
+}
+func (f *fakeDeleterAdapter) Control(context.Context, string, ControlAction) error { return nil }
+func (f *fakeDeleterAdapter) Close() error                                         { return nil }
+func (f *fakeDeleterAdapter) DeleteSession(_ context.Context, sid, _ string) error {
+	f.deleted = append(f.deleted, sid)
+	return nil
+}
+
+func TestPluginOwnedDeletionGuard(t *testing.T) {
+	dir := t.TempDir()
+	store := NewStore(dir)
+	reg := NewRegistry()
+	codexAd := &fakeDeleterAdapter{kind: AgentCodex}
+	piAd := &fakeDeleterAdapter{kind: AgentPI}
+	reg.Register(codexAd)
+	reg.Register(piAd)
+	hub := NewHub(reg, store)
+
+	// 1. Plugin-owned session migrated from pending key must remain owned & deletable.
+	store.MarkOwned("codex:pending-t1")
+	store.MigrateSession("codex:pending-t1", "codex:real-plugin-1")
+	store.UpsertSession(SessionInfo{
+		Key:        "codex:real-plugin-1",
+		Agent:      AgentCodex,
+		SessionID:  "real-plugin-1",
+		Originator: "codex_vscode",
+		Mode:       ModeManaged,
+		Status:     TaskCompleted,
+	})
+	if !store.IsPluginOwned("codex:real-plugin-1") {
+		t.Fatal("expected migrated plugin session to be owned")
+	}
+
+	// 2. Native Codex Desktop session resumed via plugin must NEVER be deletable.
+	store.PutTask(&TaskRecord{
+		ID:         "t-resume",
+		Agent:      AgentCodex,
+		SessionKey: "codex:desktop-main",
+		SessionID:  "desktop-main",
+		Mode:       ModeManaged,
+		Status:     TaskCompleted,
+	})
+	store.UpsertSession(SessionInfo{
+		Key:        "codex:desktop-main",
+		Agent:      AgentCodex,
+		SessionID:  "desktop-main",
+		Originator: "Codex Desktop",
+		Mode:       ModeManaged,
+		Status:     TaskCompleted,
+	})
+	if store.IsPluginOwned("codex:desktop-main") {
+		t.Fatal("native Codex Desktop session must not be marked pluginOwned")
+	}
+	if err := hub.DeleteSession(context.Background(), AgentCodex, "desktop-main"); err == nil {
+		t.Fatal("expected deleting native Codex Desktop session to fail")
+	}
+
+	// 3. Discovered external Pi history must not be deletable.
+	store.UpsertSession(SessionInfo{
+		Key:       "pi:external-cli",
+		Agent:     AgentPI,
+		SessionID: "external-cli",
+		Mode:      ModeHistory,
+		Status:    TaskCompleted,
+	})
+	if err := hub.DeleteSession(context.Background(), AgentPI, "external-cli"); err == nil {
+		t.Fatal("expected deleting external Pi history to fail")
+	}
+
+	// 4. Deleting plugin-owned session removes store state and calls adapter deleter.
+	if err := hub.DeleteSession(context.Background(), AgentCodex, "real-plugin-1"); err != nil {
+		t.Fatalf("unexpected delete error: %v", err)
+	}
+	if _, ok := store.GetSession("codex:real-plugin-1"); ok {
+		t.Fatal("deleted session should be removed from store")
+	}
+	if len(codexAd.deleted) != 1 || codexAd.deleted[0] != "real-plugin-1" {
+		t.Fatalf("expected adapter DeleteSession call, got %+v", codexAd.deleted)
+	}
+	_ = store.Close()
+}

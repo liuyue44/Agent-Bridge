@@ -29,6 +29,7 @@ type Adapter struct {
 var (
 	_ core.Adapter         = (*Adapter)(nil)
 	_ core.MetricsProvider = (*Adapter)(nil)
+	_ core.SessionDeleter  = (*Adapter)(nil)
 )
 
 func New() *Adapter {
@@ -367,6 +368,76 @@ func (a *Adapter) Close() error {
 		delete(a.active, k)
 	}
 	return nil
+}
+
+// DeleteSession permanently deletes a plugin-created Codex thread using `codex delete --force`.
+// It double-checks the rollout originator so native Codex Desktop threads can never be deleted.
+func (a *Adapter) DeleteSession(ctx context.Context, sessionID string, sessionFile string) error {
+	_ = a.Control(ctx, sessionID, core.ControlAction{Action: "abort"})
+
+	path := sessionFile
+	if path == "" && !strings.HasPrefix(sessionID, "pending-") {
+		if found, err := FindRolloutFile(sessionID); err == nil {
+			path = found
+		}
+	}
+	if path != "" {
+		meta := readRolloutMeta(path)
+		if meta.originator != "" && meta.originator != "codex_vscode" && meta.originator != "codex_exec" {
+			return fmt.Errorf("拒绝删除非插件创建的 Codex 对话 (originator=%s)", meta.originator)
+		}
+	}
+	if !isUUID(sessionID) {
+		return nil
+	}
+	bin, _, err := ResolveBinary()
+	if err != nil {
+		// If Codex CLI isn't installed anymore, still allow cleaning up stale store record if no file remains.
+		if path == "" {
+			return nil
+		}
+		return err
+	}
+	var out bytes.Buffer
+	cmd := exec.CommandContext(ctx, bin, "delete", "--force", sessionID)
+	cmd.Stdout = &out
+	cmd.Stderr = &out
+	if err := cmd.Run(); err != nil {
+		msg := strings.TrimSpace(out.String())
+		lower := strings.ToLower(msg)
+		if strings.Contains(lower, "not found") || strings.Contains(lower, "no session") || strings.Contains(lower, "does not exist") {
+			return nil
+		}
+		if msg == "" {
+			msg = err.Error()
+		}
+		return fmt.Errorf("codex delete failed: %s", msg)
+	}
+	if path != "" {
+		a.rollouts.mu.Lock()
+		delete(a.rollouts.entries, path)
+		a.rollouts.mu.Unlock()
+	}
+	return nil
+}
+
+func isUUID(s string) bool {
+	if len(s) != 36 {
+		return false
+	}
+	for i, c := range s {
+		if i == 8 || i == 13 || i == 18 || i == 23 {
+			if c != '-' {
+				return false
+			}
+			continue
+		}
+		isHex := (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+		if !isHex {
+			return false
+		}
+	}
+	return true
 }
 
 func (a *Adapter) trackGuard(key string, g *proclimit.Guard) {

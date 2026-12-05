@@ -71,7 +71,9 @@ type SessionInfo struct {
 	Model         string         `json:"model,omitempty"`
 	Thinking      string         `json:"thinking,omitempty"`
 	SessionFile   string         `json:"sessionFile,omitempty"`
-	Source        string         `json:"source,omitempty"` // e.g. "vscode", "cli", "exec"
+	Source        string         `json:"source,omitempty"`     // e.g. "vscode", "cli", "exec"
+	Originator    string         `json:"originator,omitempty"` // e.g. "codex_vscode", "Codex Desktop"
+	PluginOwned   bool           `json:"pluginOwned,omitempty"`
 	ActiveTask    string         `json:"activeTaskId,omitempty"`
 	LastActivity  string         `json:"lastActivity,omitempty"`
 	StartedAt     *time.Time     `json:"startedAt,omitempty"`
@@ -202,6 +204,12 @@ type HistoryLoader interface {
 // MetricsProvider is an optional capability adapters implement to expose live per-session process memory.
 type MetricsProvider interface {
 	SessionMetrics() map[string]SessionMetrics
+}
+
+// SessionDeleter is an optional capability adapters implement to permanently delete
+// plugin-created sessions from the underlying agent's local storage.
+type SessionDeleter interface {
+	DeleteSession(ctx context.Context, sessionID string, sessionFile string) error
 }
 
 // Adapter is the pluggable interface each external CLI agent implements.

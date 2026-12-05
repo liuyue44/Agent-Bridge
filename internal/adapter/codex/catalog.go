@@ -354,6 +354,7 @@ func (a *Adapter) DiscoverSessions(ctx context.Context, limit int) ([]core.Sessi
 			Cwd:         meta.cwd,
 			SessionFile: f.path,
 			Source:      meta.sourceKind,
+			Originator:  meta.originator,
 			UpdatedAt:   updated,
 		}
 		if meta.sourceKind == "exec" {
@@ -420,6 +421,7 @@ type rolloutMeta struct {
 	cwd           string
 	threadSource  string
 	sourceKind    string
+	originator    string
 	agentNickname string
 	agentPath     string
 	isSubagent    bool
@@ -465,6 +467,7 @@ func readRolloutMeta(path string) rolloutMeta {
 			ID           string          `json:"id"`
 			ParentID     string          `json:"parent_thread_id"`
 			Cwd          string          `json:"cwd"`
+			Originator   string          `json:"originator"`
 			ThreadSource string          `json:"thread_source"`
 			Source       json.RawMessage `json:"source"`
 		} `json:"payload"`
@@ -476,6 +479,7 @@ func readRolloutMeta(path string) rolloutMeta {
 		id:           rec.Payload.ID,
 		parentID:     rec.Payload.ParentID,
 		cwd:          rec.Payload.Cwd,
+		originator:   rec.Payload.Originator,
 		threadSource: rec.Payload.ThreadSource,
 	}
 	var srcStr string

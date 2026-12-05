@@ -12,7 +12,7 @@
   - 支持逐字流式输出、`summary: "auto"` 思考摘要与实时活动状态条、`.jsonl` / `.jsonl.zst` 历史聊天预览、归档会话自动 `unarchive` 续聊，以及 Codex 嵌套 L2 子代理（`thread_spawn`）按父会话折叠归组；
   - 支持传入参考图（`images`）调用 Codex 原生 `image_generation`，新增图片自动落盘到当前工作区 `<cwd>/generated_images/`（或指定的 `output_dir` / `output_file`）并在看板中一键复制路径。
 - **多子代理并发与每会话进程树内存控制**：
-  - 同一 Agent 支持多个并行会话（以 `(agent, session_id)` 为主键，支持自定义 `alias`）；
+  - 同一 Agent 支持多个并行会话（以 `(agent, session_id)` 为主键，支持自定义 `alias`），支持在总览与会话头对**由本插件拉起的对话**执行单条/勾选批量删除（自动同步清理插件记录与底层会话文件，并严格保护外部原生对话防误删）；
   - 每个受控子代理进程树绑定独立 Windows Job Object（`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` + 可选 `JOB_OBJECT_LIMIT_JOB_MEMORY`），实时统计整棵进程树内存与进程数，中止或关闭时连同孙子进程一并清理；
   - `omp` / `pi` 受控 RPC 进程闲置 `2 分钟` 自动回收释放内存；面板支持软告警阈值（默认 `1536 MB`）与可选每会话硬上限。
 - **零轮询异步唤醒**：派发任务返回 `waitCommand`，通过 `agent-bridge.exe wait [--mode all|any] <task_id...>` 在 Named Pipe 上阻塞等待，任务结束立即唤醒主控继续后续步骤。
@@ -84,7 +84,7 @@
 
 ```powershell
 $dest = Join-Path $env:USERPROFILE ".gemini\config\plugins\antigravity-agent-bridge"
-$rel  = Invoke-RestMethod "https://api.github.com/repos/luzhouchao/Agent-Bridge/releases/latest"
+$rel  = Invoke-RestMethod "https://api.github.com/repos/liuyue44/Agent-Bridge/releases/latest"
 $zip  = $rel.assets | Where-Object { $_.name -like "*-windows-amd64.zip" } | Select-Object -First 1
 $tmp  = Join-Path $env:TEMP $zip.name
 Invoke-WebRequest -Uri $zip.browser_download_url -OutFile $tmp
@@ -99,7 +99,7 @@ Remove-Item -Force $tmp
 Write-Host "Installed Antigravity Agent Bridge $($rel.tag_name) to $dest"
 ```
 
-也可以手动前往 [Releases](https://github.com/luzhouchao/Agent-Bridge/releases) 下载 `antigravity-agent-bridge-*-windows-amd64.zip`（附 `SHA256SUMS.txt`），解压到 `%USERPROFILE%\.gemini\config\plugins\antigravity-agent-bridge\`。
+也可以手动前往 [Releases](https://github.com/liuyue44/Agent-Bridge/releases) 下载 `antigravity-agent-bridge-*-windows-amd64.zip`（附 `SHA256SUMS.txt`），解压到 `%USERPROFILE%\.gemini\config\plugins\antigravity-agent-bridge\`。
 
 ### 方式二：从源码构建并安装
 
@@ -107,7 +107,7 @@ Write-Host "Installed Antigravity Agent Bridge $($rel.tag_name) to $dest"
 
 ```powershell
 # 克隆仓库
-git clone https://github.com/luzhouchao/Agent-Bridge.git
+git clone https://github.com/liuyue44/Agent-Bridge.git
 cd Agent-Bridge
 
 # 默认使用本机 Go 构建（若无本机 Go 则自动回退 WSL），并安装到

@@ -29,6 +29,8 @@ export interface SessionInfo {
   thinking?: string;
   sessionFile?: string;
   source?: string;
+  originator?: string;
+  pluginOwned?: boolean;
   activeTaskId?: string;
   lastActivity?: string;
   startedAt?: string;

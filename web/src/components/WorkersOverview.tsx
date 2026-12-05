@@ -21,6 +21,8 @@ interface WorkersOverviewProps {
   onOpenSubagent: (agent: AgentKind, subId: string, parentTitle: string) => void;
   onAbortSession: (s: SessionInfo) => void;
   onCloseSessionProc: (s: SessionInfo) => void;
+  onDeleteSession: (s: SessionInfo) => Promise<void> | void;
+  onDeleteBatch: (selected: SessionInfo[]) => Promise<void> | void;
   onAbortAll: () => void;
   onBatchSendToGemini: (selected: SessionInfo[]) => void;
   onNewTask: () => void;
@@ -46,12 +48,16 @@ export function WorkersOverview({
   onOpenSubagent,
   onAbortSession,
   onCloseSessionProc,
+  onDeleteSession,
+  onDeleteBatch,
   onAbortAll,
   onBatchSendToGemini,
   onNewTask,
   shortLabel,
 }: WorkersOverviewProps) {
   const [selectedKeys, setSelectedKeys] = useState<Record<string, boolean>>({});
+  const [confirmDeleteKey, setConfirmDeleteKey] = useState<string>("");
+  const [confirmBatchDelete, setConfirmBatchDelete] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
   const visible = sessions.filter((s) => {
@@ -75,11 +81,25 @@ export function WorkersOverview({
     return () => clearInterval(id);
   }, [running.length]);
 
+  useEffect(() => {
+    if (!confirmDeleteKey) return;
+    const t = setTimeout(() => setConfirmDeleteKey(""), 4000);
+    return () => clearTimeout(t);
+  }, [confirmDeleteKey]);
+
+  useEffect(() => {
+    if (!confirmBatchDelete) return;
+    const t = setTimeout(() => setConfirmBatchDelete(false), 4000);
+    return () => clearTimeout(t);
+  }, [confirmBatchDelete]);
+
   const totalMemMB = visible.reduce((acc, s) => acc + (s.memoryMb || 0), 0);
   const totalProcs = visible.reduce((acc, s) => acc + (s.activeProcs || 0), 0);
   const checkedSessions = visible.filter((s) => selectedKeys[s.key]);
+  const deletableChecked = checkedSessions.filter((s) => s.pluginOwned);
 
   const toggleCheck = (key: string) => {
+    setConfirmBatchDelete(false);
     setSelectedKeys((prev) => ({ ...prev, [key]: !prev[key] }));
   };
 
@@ -201,6 +221,38 @@ export function WorkersOverview({
               <span>回传</span>
             </button>
           )}
+          {s.pluginOwned && (
+            confirmDeleteKey === s.key ? (
+              <button
+                type="button"
+                className="btn danger"
+                style={{ marginLeft: "auto" }}
+                onClick={async () => {
+                  setConfirmDeleteKey("");
+                  setSelectedKeys((prev) => {
+                    const next = { ...prev };
+                    delete next[s.key];
+                    return next;
+                  });
+                  await onDeleteSession(s);
+                }}
+              >
+                <IconTrash size={14} stroke={1.9} />
+                <span>确认删除?</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="btn ghost danger-ghost"
+                style={{ marginLeft: "auto" }}
+                title="永久删除该插件拉起的对话"
+                onClick={() => setConfirmDeleteKey(s.key)}
+              >
+                <IconTrash size={14} stroke={1.75} />
+                <span>删除</span>
+              </button>
+            )
+          )}
         </div>
       </div>
     );
@@ -246,6 +298,42 @@ export function WorkersOverview({
             <IconSend size={14} stroke={1.75} />
             <span>汇总回传 ({checkedSessions.length})</span>
           </button>
+        )}
+        {deletableChecked.length > 0 && (
+          confirmBatchDelete ? (
+            <>
+              <button
+                type="button"
+                className="btn danger"
+                onClick={async () => {
+                  setConfirmBatchDelete(false);
+                  const targets = [...deletableChecked];
+                  setSelectedKeys({});
+                  await onDeleteBatch(targets);
+                }}
+              >
+                <IconTrash size={14} stroke={1.9} />
+                <span>确认删除 ({deletableChecked.length})?</span>
+              </button>
+              <button
+                type="button"
+                className="btn ghost"
+                onClick={() => setConfirmBatchDelete(false)}
+              >
+                取消
+              </button>
+            </>
+          ) : (
+            <button
+              type="button"
+              className="btn danger"
+              title="仅删除所选中由本插件拉起的对话"
+              onClick={() => setConfirmBatchDelete(true)}
+            >
+              <IconTrash size={14} stroke={1.75} />
+              <span>删除选中 ({deletableChecked.length})</span>
+            </button>
+          )
         )}
       </div>
 

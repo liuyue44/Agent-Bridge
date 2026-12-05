@@ -18,6 +18,7 @@ import {
   IconPlus,
   IconRefresh,
   IconSend,
+  IconTrash,
   IconX,
 } from "@tabler/icons-react";
 import { Composer } from "./components/Composer";
@@ -570,6 +571,7 @@ export function AppView() {
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [sheet, setSheet] = useState<"none" | "new" | "settings">("none");
   const [copiedId, setCopiedId] = useState("");
+  const [confirmDeleteActive, setConfirmDeleteActive] = useState(false);
 
   const [draft, setDraft] = useState("");
   const [deliverMode, setDeliverMode] = useState<"" | "steer" | "followUp">("");
@@ -1156,6 +1158,85 @@ export function AppView() {
     }
   };
 
+  useEffect(() => {
+    setConfirmDeleteActive(false);
+  }, [selectedKey]);
+
+  useEffect(() => {
+    if (!confirmDeleteActive) return;
+    const t = setTimeout(() => setConfirmDeleteActive(false), 4000);
+    return () => clearTimeout(t);
+  }, [confirmDeleteActive]);
+
+  const pruneDeletedLocalState = useCallback((deletedKeys: string[]) => {
+    if (deletedKeys.length === 0) return;
+    const removed = new Set(deletedKeys);
+    setSessions((prev) => {
+      const remaining = prev.filter((s) => !removed.has(s.key));
+      setSelectedKey((cur) => (removed.has(cur) ? remaining[0]?.key || "" : cur));
+      return remaining;
+    });
+    setTasks((prev) => prev.filter((t) => !removed.has(t.sessionKey)));
+    setEventsBySession((prev) => {
+      const next = { ...prev };
+      for (const k of deletedKeys) delete next[k];
+      return next;
+    });
+    setHistoryBySession((prev) => {
+      const next = { ...prev };
+      for (const k of deletedKeys) delete next[k];
+      return next;
+    });
+  }, []);
+
+  const handleDeleteSession = async (s: SessionInfo) => {
+    if (!s.pluginOwned) {
+      flash("仅限删除由插件拉起的对话");
+      return;
+    }
+    setBusyAction(true);
+    try {
+      await callTool("app_control", {
+        action: "delete",
+        agent: s.agent,
+        sessionId: s.sessionId,
+      });
+      pruneDeletedLocalState([s.key]);
+      flash(`已删除对话: ${shortLabel(s)}`);
+    } catch (err: any) {
+      flash(`删除失败: ${err?.message || err}`);
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
+  const handleDeleteBatch = async (targets: SessionInfo[]) => {
+    const owned = targets.filter((s) => s.pluginOwned);
+    if (owned.length === 0) {
+      flash("仅限删除由插件拉起的对话");
+      return;
+    }
+    setBusyAction(true);
+    try {
+      const res = await callTool("app_control", {
+        action: "delete_batch",
+        sessionKeys: owned.map((s) => s.key),
+      });
+      const deleted: string[] = Array.isArray(res?.deleted) ? res.deleted : [];
+      const failedCount = res?.failed ? Object.keys(res.failed).length : 0;
+      pruneDeletedLocalState(deleted);
+      if (failedCount > 0) {
+        flash(`已删除 ${deleted.length} 个对话，${failedCount} 个失败`);
+      } else {
+        flash(`已删除 ${deleted.length} 个插件对话`);
+      }
+    } catch (err: any) {
+      flash(`批量删除失败: ${err?.message || err}`);
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
   const handleUpdatePolicy = async (next: ResourcePolicy) => {
     setPolicy(next);
     try {
@@ -1433,6 +1514,8 @@ export function AppView() {
               onOpenSubagent={handleOpenSubagent}
               onAbortSession={handleAbortSession}
               onCloseSessionProc={handleCloseSessionProc}
+              onDeleteSession={handleDeleteSession}
+              onDeleteBatch={handleDeleteBatch}
               onAbortAll={handleAbortAll}
               onBatchSendToGemini={handleBatchSendToGemini}
               onNewTask={() => setSheet("new")}
@@ -1482,6 +1565,33 @@ export function AppView() {
                         <IconSend size={14} stroke={1.75} />
                         <span>回传</span>
                       </button>
+                    )}
+                    {activeSession.pluginOwned && (
+                      confirmDeleteActive ? (
+                        <button
+                          type="button"
+                          className="btn danger"
+                          disabled={busyAction}
+                          onClick={() => {
+                            setConfirmDeleteActive(false);
+                            void handleDeleteSession(activeSession);
+                          }}
+                        >
+                          <IconTrash size={13} stroke={1.9} />
+                          <span>确认删除?</span>
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          className="icon-btn danger"
+                          disabled={busyAction}
+                          aria-label="删除该插件对话"
+                          title="永久删除该插件拉起的对话"
+                          onClick={() => setConfirmDeleteActive(true)}
+                        >
+                          <IconTrash size={14} stroke={1.75} />
+                        </button>
+                      )
                     )}
                   </div>
                 </div>
