@@ -1,0 +1,54 @@
+package main
+
+import (
+	"strings"
+	"testing"
+	"unicode/utf8"
+
+	"github.com/antigravity/agent-bridge/internal/core"
+	"github.com/antigravity/agent-bridge/internal/ipc"
+)
+
+func TestFormatWaitOutputCompactAndTruncate(t *testing.T) {
+	longResult := strings.Repeat("汉", 600) + "END"
+	resp := &ipc.WaitResponse{
+		Type: "wait_result",
+		Tasks: []*core.TaskRecord{
+			{
+				ID:         "tsk_1",
+				Agent:      core.AgentCodex,
+				SessionKey: "codex:s1",
+				SessionID:  "s1",
+				Prompt:     "very long prompt that should not echo back",
+				Status:     core.TaskCompleted,
+				Result:     longResult,
+			},
+		},
+	}
+
+	compact := formatWaitOutput(resp, false, 200)
+	if len(compact.Tasks) != 1 {
+		t.Fatalf("expected 1 task, got %d", len(compact.Tasks))
+	}
+	got := compact.Tasks[0]
+	if got.Prompt != "" {
+		t.Fatalf("expected prompt omitted by default, got %q", got.Prompt)
+	}
+	if !got.ResultTruncated {
+		t.Fatalf("expected ResultTruncated=true")
+	}
+	if !utf8.ValidString(got.Result) {
+		t.Fatalf("truncated result is not valid UTF-8")
+	}
+	if !strings.HasSuffix(got.Result, "END") {
+		t.Fatalf("expected tail preserved, got %q", got.Result[len(got.Result)-20:])
+	}
+
+	full := formatWaitOutput(resp, true, 0)
+	if full.Tasks[0].Prompt != resp.Tasks[0].Prompt {
+		t.Fatalf("expected prompt included when includePrompt=true")
+	}
+	if full.Tasks[0].ResultTruncated || full.Tasks[0].Result != longResult {
+		t.Fatalf("expected untruncated result when maxResultChars=0")
+	}
+}

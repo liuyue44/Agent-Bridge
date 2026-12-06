@@ -8,11 +8,115 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/antigravity/agent-bridge/internal/clipboard"
 	"github.com/antigravity/agent-bridge/internal/core"
 	"github.com/antigravity/agent-bridge/internal/extmgr"
+	"github.com/antigravity/agent-bridge/internal/updater"
 )
+
+const (
+	defaultModelSessionLimit = 20
+	defaultModelTaskLimit    = 10
+	maxSessionTitleRunes     = 120
+	maxTaskPreviewRunes      = 240
+)
+
+type modelSessionSummary struct {
+	Key          core.SessionKey     `json:"key"`
+	Agent        core.AgentKind      `json:"agent"`
+	SessionID    string              `json:"sessionId"`
+	Alias        string              `json:"alias,omitempty"`
+	Title        string              `json:"title,omitempty"`
+	Mode         core.SessionMode    `json:"mode"`
+	Status       core.TaskStatus     `json:"status"`
+	Cwd          string              `json:"cwd,omitempty"`
+	Model        string              `json:"model,omitempty"`
+	Source       string              `json:"source,omitempty"`
+	ActiveTaskID string              `json:"activeTaskId,omitempty"`
+	Subagents    []core.SubagentInfo `json:"subagents,omitempty"`
+	UpdatedAt    time.Time           `json:"updatedAt"`
+}
+
+type modelTaskView struct {
+	ID              string           `json:"id"`
+	Agent           core.AgentKind   `json:"agent"`
+	SessionKey      core.SessionKey  `json:"sessionKey"`
+	SessionID       string           `json:"sessionId,omitempty"`
+	Alias           string           `json:"alias,omitempty"`
+	Mode            core.SessionMode `json:"mode,omitempty"`
+	Prompt          string           `json:"prompt,omitempty"`
+	Model           string           `json:"model,omitempty"`
+	Reasoning       string           `json:"reasoning,omitempty"`
+	Sandbox         string           `json:"sandbox,omitempty"`
+	Status          core.TaskStatus  `json:"status"`
+	Result          string           `json:"result,omitempty"`
+	ResultTruncated bool             `json:"resultTruncated,omitempty"`
+	GeneratedImages []string         `json:"generatedImages,omitempty"`
+	Error           string           `json:"error,omitempty"`
+	FinishedAt      *time.Time       `json:"finishedAt,omitempty"`
+}
+
+func truncateRunes(s string, max int) (string, bool) {
+	if max <= 0 || utf8.RuneCountInString(s) <= max {
+		return s, false
+	}
+	r := []rune(s)
+	return string(r[:max]) + "...", true
+}
+
+func toModelSessions(list []core.SessionInfo) []modelSessionSummary {
+	out := make([]modelSessionSummary, len(list))
+	for i, s := range list {
+		title, _ := truncateRunes(s.Title, maxSessionTitleRunes)
+		out[i] = modelSessionSummary{
+			Key:          s.Key,
+			Agent:        s.Agent,
+			SessionID:    s.SessionID,
+			Alias:        s.Alias,
+			Title:        title,
+			Mode:         s.Mode,
+			Status:       s.Status,
+			Cwd:          s.Cwd,
+			Model:        s.Model,
+			Source:       s.Source,
+			ActiveTaskID: s.ActiveTask,
+			Subagents:    s.Subagents,
+			UpdatedAt:    s.UpdatedAt,
+		}
+	}
+	return out
+}
+
+func toModelTask(t *core.TaskRecord, includePrompt bool, previewResult bool) modelTaskView {
+	res := t.Result
+	truncated := false
+	if previewResult {
+		res, truncated = truncateRunes(res, maxTaskPreviewRunes)
+	}
+	view := modelTaskView{
+		ID:              t.ID,
+		Agent:           t.Agent,
+		SessionKey:      t.SessionKey,
+		SessionID:       t.SessionID,
+		Alias:           t.Alias,
+		Mode:            t.Mode,
+		Model:           t.Model,
+		Reasoning:       t.Reasoning,
+		Sandbox:         t.Sandbox,
+		Status:          t.Status,
+		Result:          res,
+		ResultTruncated: truncated,
+		GeneratedImages: t.GeneratedImages,
+		Error:           t.Error,
+		FinishedAt:      t.FinishedAt,
+	}
+	if includePrompt {
+		view.Prompt = t.Prompt
+	}
+	return view
+}
 
 func metaAuxPane(includeGlobal bool) map[string]any {
 	eps := []map[string]any{
@@ -56,7 +160,7 @@ type boardCatalog struct {
 
 const boardWarmupTimeout = 10 * time.Second
 
-func RegisterBridgeTools(s *Server, hub *core.Hub) {
+func RegisterBridgeTools(s *Server, hub *core.Hub, upd *updater.Manager) {
 	exePath, _ := os.Executable()
 	var catalog atomic.Pointer[boardCatalog]
 	var catalogMu sync.Mutex
@@ -118,6 +222,13 @@ func RegisterBridgeTools(s *Server, hub *core.Hub) {
 		defer cancel()
 		loadCatalog(ctx, false)
 	}()
+	if upd != nil {
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), boardWarmupTimeout)
+			defer cancel()
+			_ = upd.Check(ctx, false)
+		}()
+	}
 
 	snapshot := func(focusKey core.SessionKey, current *boardCatalog, includeModels bool) map[string]any {
 		seq := hub.Store.LatestSeq()
@@ -131,6 +242,9 @@ func RegisterBridgeTools(s *Server, hub *core.Hub) {
 			"policy":          hub.Store.Policy(),
 			"extensions":      extmgr.ListStatuses(),
 			"exePath":         exePath,
+		}
+		if upd != nil {
+			snap["update"] = upd.Cached()
 		}
 		if current != nil {
 			snap["health"] = current.health
@@ -229,14 +343,20 @@ func RegisterBridgeTools(s *Server, hub *core.Hub) {
 				return nil, err
 			}
 			waitCmd := fmt.Sprintf(`"%s" wait %s`, exePath, task.ID)
-			snap := buildSnapshot(ctx, task.SessionKey, false)
-			snap["dispatchedTask"] = task
-			snap["waitCommand"] = waitCmd
-			summary := fmt.Sprintf(
-				"Dispatched %s task %s (sessionKey=%s, mode=%s).\nTo wait asynchronously without polling, run in background:\n%s",
-				task.Agent, task.ID, task.SessionKey, task.Mode, waitCmd,
-			)
-			return TextResult(summary, snap), nil
+			payload := map[string]any{
+				"taskId":      task.ID,
+				"agent":       task.Agent,
+				"sessionKey":  task.SessionKey,
+				"sessionId":   task.SessionID,
+				"mode":        task.Mode,
+				"status":      task.Status,
+				"waitCommand": waitCmd,
+			}
+			if task.Alias != "" {
+				payload["alias"] = task.Alias
+			}
+			b, _ := json.Marshal(payload)
+			return TextResult(string(b), nil), nil
 		},
 	})
 
@@ -256,9 +376,15 @@ func RegisterBridgeTools(s *Server, hub *core.Hub) {
 				SessionKey core.SessionKey `json:"session_key"`
 			}
 			_ = json.Unmarshal(raw, &in)
-			snap := snapshot(in.SessionKey, catalog.Load(), true)
 			refreshSessions()
-			return TextResult("Agent Bridge board opened.", snap), nil
+			// Return only the focus directive; the board iframe fetches full state via app-only tools (zero model token overhead).
+			focusPayload := map[string]any{}
+			msg := "Agent Bridge board opened."
+			if in.SessionKey != "" {
+				focusPayload["focusSessionKey"] = in.SessionKey
+				msg = "Agent Bridge board focused: " + string(in.SessionKey)
+			}
+			return TextResult(msg, focusPayload), nil
 		},
 	})
 
@@ -279,9 +405,12 @@ func RegisterBridgeTools(s *Server, hub *core.Hub) {
 				Limit int            `json:"limit"`
 			}
 			_ = json.Unmarshal(raw, &in)
+			if in.Limit <= 0 {
+				in.Limit = defaultModelSessionLimit
+			}
 			list := hub.RefreshSessions(ctx, in.Agent, in.Limit)
-			b, _ := json.MarshalIndent(list, "", "  ")
-			return TextResult(string(b), map[string]any{"sessions": list}), nil
+			b, _ := json.Marshal(toModelSessions(list))
+			return TextResult(string(b), nil), nil
 		},
 	})
 
@@ -303,8 +432,8 @@ func RegisterBridgeTools(s *Server, hub *core.Hub) {
 			}
 			_ = json.Unmarshal(raw, &in)
 			models := hub.ListModels(ctx, in.Agent, in.Refresh)
-			b, _ := json.MarshalIndent(models, "", "  ")
-			return TextResult(string(b), map[string]any{"models": models}), nil
+			b, _ := json.Marshal(models)
+			return TextResult(string(b), nil), nil
 		},
 	})
 
@@ -315,14 +444,16 @@ func RegisterBridgeTools(s *Server, hub *core.Hub) {
 		InputSchema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"task_id": map[string]any{"type": "string"},
-				"limit":   map[string]any{"type": "integer"},
+				"task_id":        map[string]any{"type": "string"},
+				"limit":          map[string]any{"type": "integer"},
+				"include_prompt": map[string]any{"type": "boolean", "description": "Include original dispatch prompt (omitted by default to save context tokens)."},
 			},
 		},
 		Handler: func(_ context.Context, raw json.RawMessage) (*ToolResult, error) {
 			var in struct {
-				TaskID string `json:"task_id"`
-				Limit  int    `json:"limit"`
+				TaskID        string `json:"task_id"`
+				Limit         int    `json:"limit"`
+				IncludePrompt bool   `json:"include_prompt"`
 			}
 			_ = json.Unmarshal(raw, &in)
 			if in.TaskID != "" {
@@ -330,15 +461,19 @@ func RegisterBridgeTools(s *Server, hub *core.Hub) {
 				if !ok {
 					return nil, fmt.Errorf("task not found: %s", in.TaskID)
 				}
-				b, _ := json.MarshalIndent(t, "", "  ")
-				return TextResult(string(b), map[string]any{"task": t}), nil
+				b, _ := json.Marshal(toModelTask(t, in.IncludePrompt, false))
+				return TextResult(string(b), nil), nil
 			}
 			if in.Limit <= 0 {
-				in.Limit = 20
+				in.Limit = defaultModelTaskLimit
 			}
 			tasks := hub.Store.ListTasks(in.Limit)
-			b, _ := json.MarshalIndent(tasks, "", "  ")
-			return TextResult(string(b), map[string]any{"tasks": tasks}), nil
+			views := make([]modelTaskView, len(tasks))
+			for i, t := range tasks {
+				views[i] = toModelTask(t, in.IncludePrompt, true)
+			}
+			b, _ := json.Marshal(views)
+			return TextResult(string(b), nil), nil
 		},
 	})
 
@@ -376,7 +511,7 @@ func RegisterBridgeTools(s *Server, hub *core.Hub) {
 				if err := hub.AbortTask(in.TaskID); err != nil {
 					return nil, err
 				}
-				return TextResult("Aborted task "+in.TaskID, map[string]any{"ok": true}), nil
+				return TextResult("Aborted task "+in.TaskID, nil), nil
 			}
 			if err := hub.ControlSession(ctx, in.Agent, in.SessionID, core.ControlAction{
 				Action:    in.Action,
@@ -386,7 +521,7 @@ func RegisterBridgeTools(s *Server, hub *core.Hub) {
 			}); err != nil {
 				return nil, err
 			}
-			return TextResult("Control action applied: "+in.Action, map[string]any{"ok": true}), nil
+			return TextResult("Control action applied: "+in.Action, nil), nil
 		},
 	})
 
@@ -618,6 +753,46 @@ func RegisterBridgeTools(s *Server, hub *core.Hub) {
 				}
 			}
 			return TextResult("ok", map[string]any{"extensions": extmgr.ListStatuses()}), nil
+		},
+	})
+
+	s.AddTool(&ToolDef{
+		Name:        "app_update",
+		Description: "Check for upstream GitHub Release updates or apply hot self-update from the board UI.",
+		Meta:        metaAppOnly(),
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"action": map[string]any{"type": "string", "enum": []string{"status", "check", "apply"}},
+				"force":  map[string]any{"type": "boolean"},
+			},
+		},
+		Handler: func(ctx context.Context, raw json.RawMessage) (*ToolResult, error) {
+			if upd == nil {
+				return nil, fmt.Errorf("updater is not configured")
+			}
+			var in struct {
+				Action string `json:"action"`
+				Force  *bool  `json:"force"`
+			}
+			_ = json.Unmarshal(raw, &in)
+			switch in.Action {
+			case "check":
+				force := true
+				if in.Force != nil {
+					force = *in.Force
+				}
+				return TextResult("ok", map[string]any{"update": upd.Check(ctx, force)}), nil
+			case "apply":
+				force := in.Force != nil && *in.Force
+				applyRes, checkRes, err := upd.Apply(ctx, force)
+				if err != nil {
+					return nil, err
+				}
+				return TextResult("ok", map[string]any{"result": applyRes, "update": checkRes}), nil
+			default:
+				return TextResult("ok", map[string]any{"update": upd.Cached()}), nil
+			}
 		},
 	})
 }

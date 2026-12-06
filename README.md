@@ -67,7 +67,7 @@
 
 ### 看板内部工具（App-only，不占用模型上下文）
 
-`app_snapshot`、`app_wait_events`、`app_dispatch`、`app_control`（含 `copy` / `abort_all` / `set_policy` / `rename`）、`app_models`、`app_history`、`app_extensions`。
+`app_snapshot`、`app_wait_events`、`app_dispatch`、`app_control`（含 `copy` / `abort_all` / `set_policy` / `rename`）、`app_models`、`app_history`、`app_extensions`、`app_update`（后台 6 小时缓存静默检查 GitHub Releases 上游更新，支持看板内一键 SHA256 校验热替换自更新）。
 
 ---
 
@@ -140,8 +140,13 @@ pwsh -NoProfile -File .\scripts\build-install.ps1 -SkipInstall
 # 启动 MCP 服务器（由 Antigravity 按 plugin/mcp_config.json 自动拉起）
 agent-bridge.exe serve-mcp --data-dir "<plugin_data_dir>"
 
-# 零轮询阻塞等待一个或多个异步任务完成（支持 --mode all|any）
+# 零轮询阻塞等待一个或多个异步任务完成（支持 --mode all|any，默认 --timeout 1800、--max-result-chars 12000）
 agent-bridge.exe wait --mode all <task_id_1> <task_id_2>
+
+# 查看当前版本 / 检查上游 GitHub Releases 更新 / 一键校验 SHA256 并热替换自更新
+agent-bridge.exe version
+agent-bridge.exe update --check
+agent-bridge.exe update
 
 # 查看本机检测到的 Agent 版本与可用模型目录
 agent-bridge.exe health

@@ -41,6 +41,7 @@ import type {
   SessionInfo,
   SnapshotPayload,
   TaskRecord,
+  UpdateStatus,
 } from "./types";
 
 type StreamBlock =
@@ -560,6 +561,8 @@ export function AppView() {
   const [modelsByAgent, setModelsByAgent] = useState<Partial<Record<AgentKind, ModelInfo[]>>>({});
   const [health, setHealth] = useState<AgentHealth[]>([]);
   const [extensions, setExtensions] = useState<ExtStatus[]>([]);
+  const [updateInfo, setUpdateInfo] = useState<UpdateStatus | null>(null);
+  const [updatingPlugin, setUpdatingPlugin] = useState(false);
   const [eventsBySession, setEventsBySession] = useState<Record<string, StreamEvent[]>>({});
   const [historyBySession, setHistoryBySession] = useState<Record<string, HistoryMessage[]>>({});
   const [loadingHistoryKey, setLoadingHistoryKey] = useState<string>("");
@@ -685,10 +688,11 @@ export function AppView() {
     }
     if (Array.isArray(snap.health)) setHealth(snap.health);
     if (Array.isArray(snap.extensions)) setExtensions(snap.extensions);
+    if (snap.update) setUpdateInfo(snap.update);
   }, []);
 
   useEffect(() => {
-    const app = new App({ name: "Antigravity Agent Bridge", version: "0.2.0" }, {});
+    const app = new App({ name: "Antigravity Agent Bridge", version: "0.2.2" }, {});
     appRef.current = app;
     receivedSnapshotRef.current = false;
     let alive = true;
@@ -791,6 +795,12 @@ export function AppView() {
         const catalog = await callTool("app_models", { refresh: false }).catch(() => undefined);
         if (alive && !hasModelsRef.current) applySnapshot(catalog);
       }
+
+      void callTool("app_update", { action: "check", force: false })
+        .then((res) => {
+          if (alive && res?.update) setUpdateInfo(res.update);
+        })
+        .catch(() => {});
     })();
 
     return () => {
@@ -1265,6 +1275,44 @@ export function AppView() {
     }
   };
 
+  const handleCheckUpdate = async () => {
+    setUpdatingPlugin(true);
+    try {
+      const res = await callTool("app_update", { action: "check", force: true });
+      const info = res?.update as UpdateStatus | undefined;
+      if (info) setUpdateInfo(info);
+      if (info?.error) {
+        flash(`检查更新失败: ${info.error}`);
+      } else if (info?.hasUpdate && info.latestVersion) {
+        flash(`发现新版本 v${info.latestVersion}`);
+      } else if (info?.currentVersion) {
+        flash(`已是最新版本 v${info.currentVersion}`);
+      }
+    } catch (err: any) {
+      flash(`检查更新失败: ${err?.message || err}`);
+    } finally {
+      setUpdatingPlugin(false);
+    }
+  };
+
+  const handleApplyUpdate = async () => {
+    setUpdatingPlugin(true);
+    try {
+      const res = await callTool("app_update", { action: "apply", force: false });
+      const info = res?.update as UpdateStatus | undefined;
+      if (info) setUpdateInfo(info);
+      if (res?.result?.updated) {
+        flash(`已更新至 v${res.result.toVersion}，请在 Plugins 页重新开关一次以加载新进程`);
+      } else {
+        flash(res?.result?.message || "当前已是最新版本");
+      }
+    } catch (err: any) {
+      flash(`自动更新失败: ${err?.message || err}`);
+    } finally {
+      setUpdatingPlugin(false);
+    }
+  };
+
   const renderCompactRow = (s: SessionInfo) => {
     const dir = lastPathSegment(s.cwd);
     const isCopied = copiedId === s.sessionId;
@@ -1344,11 +1392,29 @@ export function AppView() {
           <button
             type="button"
             className="icon-btn"
+            style={{ position: "relative" }}
             onClick={() => setSheet("settings")}
             aria-label="设置"
-            title="内存策略、内核状态与热扩展"
+            title={
+              updateInfo?.hasUpdate && updateInfo.latestVersion
+                ? `发现新版本 v${updateInfo.latestVersion}（点击打开设置更新）`
+                : "内存策略、内核状态、热扩展与插件更新"
+            }
           >
             <IconAdjustmentsHorizontal size={15} stroke={1.75} />
+            {updateInfo?.hasUpdate && (
+              <span
+                style={{
+                  position: "absolute",
+                  top: 4,
+                  right: 4,
+                  width: 6,
+                  height: 6,
+                  borderRadius: "50%",
+                  background: "var(--ok, #34d399)",
+                }}
+              />
+            )}
           </button>
         </div>
       </header>
@@ -1864,6 +1930,79 @@ export function AppView() {
                   >
                     <IconX size={16} stroke={1.75} />
                   </button>
+                </div>
+
+                <div className="sess-group-title" style={{ paddingLeft: 0 }}>
+                  插件版本与上游更新（GitHub Releases）
+                </div>
+                <div className="status-row">
+                  <div style={{ minWidth: 0 }}>
+                    <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                      <span
+                        className={`dot ${
+                          updateInfo?.error
+                            ? "failed"
+                            : updateInfo?.hasUpdate
+                              ? "running"
+                              : "completed"
+                        }`}
+                      />
+                      <strong>v{updateInfo?.currentVersion || "0.2.2"}</strong>
+                      {updateInfo?.restartRequired && updateInfo.appliedVersion ? (
+                        <span className="mono-metric" style={{ color: "var(--ok, #34d399)" }}>
+                          已安装 v{updateInfo.appliedVersion}（请开关插件重载）
+                        </span>
+                      ) : updateInfo?.hasUpdate && updateInfo.latestVersion ? (
+                        <span className="mono-metric" style={{ color: "var(--accent)" }}>
+                          可更新至 v{updateInfo.latestVersion}
+                        </span>
+                      ) : updateInfo?.latestVersion ? (
+                        <span className="mono-metric" style={{ color: "var(--fg-2)" }}>
+                          已是最新（上游 v{updateInfo.latestVersion}）
+                        </span>
+                      ) : (
+                        <span className="mono-metric" style={{ color: "var(--fg-3)" }}>
+                          {updateInfo?.error ? "检查失败" : "尚未检查"}
+                        </span>
+                      )}
+                    </div>
+                    <div
+                      className="mono-metric"
+                      style={{ color: "var(--fg-3)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
+                      title={updateInfo?.error || updateInfo?.repo || "liuyue44/Agent-Bridge"}
+                    >
+                      {updateInfo?.error || updateInfo?.repo || "liuyue44/Agent-Bridge"}
+                    </div>
+                  </div>
+                  <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
+                    {updateInfo?.releaseUrl && (
+                      <button
+                        type="button"
+                        className="btn"
+                        onClick={() => handleOpenLink(updateInfo.releaseUrl!)}
+                      >
+                        发布页
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="btn"
+                      disabled={updatingPlugin}
+                      onClick={handleCheckUpdate}
+                    >
+                      {updatingPlugin ? "处理中…" : "检查更新"}
+                    </button>
+                    {updateInfo?.hasUpdate && (
+                      <button
+                        type="button"
+                        className="btn primary"
+                        disabled={updatingPlugin}
+                        onClick={handleApplyUpdate}
+                      >
+                        一键更新
+                      </button>
+                    )}
+                  </div>
                 </div>
 
                 <div className="sess-group-title" style={{ paddingLeft: 0 }}>

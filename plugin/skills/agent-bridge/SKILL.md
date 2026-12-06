@@ -34,10 +34,12 @@ description: 通过 Antigravity Agent Bridge 统一调度本机 Codex、OMP 与 
    - 派单给 Codex / GPT 写代码或改 Bug 时，在任务要求中明确边界：
      - **执行层**：只做一次与改动直接相关的最小必要构建/专项测试验证，严禁无新改动反复重跑测试、严禁反复重读已看文件、严禁为小改额外编写大堆测试或冒烟脚本；
      - **代码层**：仅在外部输入、IO 与公共接口边界做必要校验，内部可信路径严禁堆砌冗余判空、重复验证包装层或假设性兜底代码。
-5. **零轮询异步自动回传（可选）**：
-   - 需要等外部 Agent 跑完自动唤醒继续下一棒时，将 `agent_dispatch` 返回的绝对路径 `waitCommand` 通过 `run_command` 放入后台执行（`WaitMsBeforeAsync: 500`，`NotificationTimeoutSeconds: 600`）：
-     - 单个任务：直接执行返回的 `waitCommand`
-     - 多个并发任务：`<agent-bridge.exe 绝对路径> wait --mode all <id1> <id2>`（或 `--mode any` 谁先完成先唤醒）
+5. **零轮询休眠与省额度调度（强制）**：
+   - **任务分流**：1–2 步可完成的轻量读改由主控直接处理；多文件修改、长程编译调试、批量代码审查与原生生图再派发外部 Agent，以最大化节省主控额度。
+   - **单次合并等待 + 立即停工**：将 `agent_dispatch` 返回的 `waitCommand` 通过 `run_command` 放入后台（`WaitMsBeforeAsync: 500`，重任务 `NotificationTimeoutSeconds: 1800`）后**立即结束本轮、不再调用工具**，让外层主控彻底挂起（0 Token 消耗），等待后台任务退出自动唤醒：
+     - 单个任务：直接执行返回的 `waitCommand`（默认 `--timeout 1800`、`--max-result-chars 12000`，默认省略重复的 `prompt` 回显；需要看完整截断结果时再调用 `agent_get_task(task_id)`）
+     - 多个并发任务：合并为单条 `<agent-bridge.exe 绝对路径> wait --mode all <id1> <id2>`（或 `--mode any`），避免每个子任务单独唤醒主控一次
+   - 严禁循环调 `agent_get_task` 或 `sleep` 轮询；看板已打开且无需切换焦点时不必重复调用 `agent_open_board`。
    - 放养后台任务无需等待，用户可在右侧看板实时观察并在「总览」里批量管理或点击「回传」。
 6. **过程控制**：
    - 使用 `agent_control` 对运行中会话执行 `abort`、`steer`、`follow_up`、`set_model` 或 `close`。

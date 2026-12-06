@@ -1,0 +1,602 @@
+package updater
+
+import (
+	"archive/zip"
+	"bufio"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+	"unicode/utf8"
+)
+
+const (
+	DefaultRepo    = "liuyue44/Agent-Bridge"
+	defaultAPIBase = "https://api.github.com"
+	defaultTTL     = 6 * time.Hour
+	maxZipFileSize = 256 << 20 // 256 MiB per extracted entry
+	maxNotesRunes  = 800
+)
+
+type Options struct {
+	Repo           string
+	CurrentVersion string
+	PluginDir      string
+	APIBase        string
+	GOOS           string
+	GOARCH         string
+	HTTPClient     *http.Client
+}
+
+type CheckResult struct {
+	Repo           string    `json:"repo"`
+	CurrentVersion string    `json:"currentVersion"`
+	LatestVersion  string    `json:"latestVersion,omitempty"`
+	HasUpdate      bool      `json:"hasUpdate"`
+	ReleaseURL     string    `json:"releaseUrl,omitempty"`
+	AssetName      string    `json:"assetName,omitempty"`
+	AssetURL       string    `json:"assetUrl,omitempty"`
+	ChecksumURL    string    `json:"checksumUrl,omitempty"`
+	PublishedAt    string    `json:"publishedAt,omitempty"`
+	Notes          string    `json:"notes,omitempty"`
+	AppliedVersion string    `json:"appliedVersion,omitempty"`
+	RestartNeeded  bool      `json:"restartRequired,omitempty"`
+	CheckedAt      time.Time `json:"checkedAt"`
+	Error          string    `json:"error,omitempty"`
+}
+
+type ApplyResult struct {
+	Updated         bool   `json:"updated"`
+	FromVersion     string `json:"fromVersion"`
+	ToVersion       string `json:"toVersion"`
+	PluginDir       string `json:"pluginDir"`
+	AssetName       string `json:"assetName,omitempty"`
+	SHA256          string `json:"sha256,omitempty"`
+	ChecksumChecked bool   `json:"checksumChecked,omitempty"`
+	RestartRequired bool   `json:"restartRequired,omitempty"`
+	Message         string `json:"message"`
+}
+
+type Manager struct {
+	opts Options
+	ttl  time.Duration
+
+	mu     sync.Mutex
+	cached atomic.Pointer[CheckResult]
+}
+
+func NewManager(opts Options) *Manager {
+	return &Manager{
+		opts: normalizeOptions(opts),
+		ttl:  defaultTTL,
+	}
+}
+
+func (m *Manager) Cached() *CheckResult {
+	if c := m.cached.Load(); c != nil {
+		cp := *c
+		return &cp
+	}
+	return &CheckResult{
+		Repo:           m.opts.Repo,
+		CurrentVersion: normalizeVersion(m.opts.CurrentVersion),
+	}
+}
+
+func (m *Manager) Check(ctx context.Context, force bool) *CheckResult {
+	if !force {
+		if c := m.cached.Load(); c != nil && c.Error == "" && time.Since(c.CheckedAt) < m.ttl {
+			cp := *c
+			return &cp
+		}
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !force {
+		if c := m.cached.Load(); c != nil && c.Error == "" && time.Since(c.CheckedAt) < m.ttl {
+			cp := *c
+			return &cp
+		}
+	}
+	prev := m.cached.Load()
+	res, err := Check(ctx, m.opts)
+	if err != nil {
+		res = &CheckResult{
+			Repo:           m.opts.Repo,
+			CurrentVersion: normalizeVersion(m.opts.CurrentVersion),
+			CheckedAt:      time.Now(),
+			Error:          err.Error(),
+		}
+	}
+	if prev != nil && prev.AppliedVersion != "" {
+		res.AppliedVersion = prev.AppliedVersion
+		res.RestartNeeded = prev.RestartNeeded
+		if res.LatestVersion != "" && CompareVersions(prev.AppliedVersion, res.LatestVersion) >= 0 {
+			res.HasUpdate = false
+		}
+	}
+	m.cached.Store(res)
+	cp := *res
+	return &cp
+}
+
+func (m *Manager) Apply(ctx context.Context, force bool) (*ApplyResult, *CheckResult, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	applyRes, checkRes, err := applyWithCheck(ctx, m.opts, force)
+	if checkRes != nil {
+		if err == nil && applyRes != nil && applyRes.Updated {
+			checkRes.AppliedVersion = applyRes.ToVersion
+			checkRes.RestartNeeded = true
+			checkRes.HasUpdate = false
+		}
+		m.cached.Store(checkRes)
+	}
+	return applyRes, m.Cached(), err
+}
+
+func normalizeOptions(opts Options) Options {
+	if opts.Repo == "" {
+		if envRepo := strings.TrimSpace(os.Getenv("AGENT_BRIDGE_UPDATE_REPO")); envRepo != "" {
+			opts.Repo = envRepo
+		} else {
+			opts.Repo = DefaultRepo
+		}
+	}
+	if opts.APIBase == "" {
+		opts.APIBase = defaultAPIBase
+	}
+	opts.APIBase = strings.TrimRight(opts.APIBase, "/")
+	if opts.GOOS == "" {
+		opts.GOOS = runtime.GOOS
+	}
+	if opts.GOARCH == "" {
+		opts.GOARCH = runtime.GOARCH
+	}
+	if opts.HTTPClient == nil {
+		opts.HTTPClient = &http.Client{Timeout: 45 * time.Second}
+	}
+	return opts
+}
+
+func normalizeVersion(v string) string {
+	v = strings.TrimSpace(v)
+	v = strings.TrimPrefix(v, "v")
+	v = strings.TrimPrefix(v, "V")
+	return v
+}
+
+// CompareVersions compares two semver-like strings (with optional leading "v").
+// Returns -1 if a < b, 0 if a == b, 1 if a > b.
+func CompareVersions(a, b string) int {
+	aCore, aPre := splitVersion(a)
+	bCore, bPre := splitVersion(b)
+	n := max(len(aCore), len(bCore))
+	for i := 0; i < n; i++ {
+		var av, bv int
+		if i < len(aCore) {
+			av = aCore[i]
+		}
+		if i < len(bCore) {
+			bv = bCore[i]
+		}
+		if av < bv {
+			return -1
+		}
+		if av > bv {
+			return 1
+		}
+	}
+	switch {
+	case aPre == "" && bPre == "":
+		return 0
+	case aPre == "":
+		return 1 // release > prerelease
+	case bPre == "":
+		return -1
+	case aPre < bPre:
+		return -1
+	case aPre > bPre:
+		return 1
+	default:
+		return 0
+	}
+}
+
+func splitVersion(v string) ([]int, string) {
+	v = normalizeVersion(v)
+	if idx := strings.IndexByte(v, '+'); idx >= 0 {
+		v = v[:idx]
+	}
+	pre := ""
+	if idx := strings.IndexByte(v, '-'); idx >= 0 {
+		pre = v[idx+1:]
+		v = v[:idx]
+	}
+	if v == "" {
+		return nil, pre
+	}
+	parts := strings.Split(v, ".")
+	nums := make([]int, len(parts))
+	for i, p := range parts {
+		n, err := strconv.Atoi(p)
+		if err == nil && n >= 0 {
+			nums[i] = n
+		}
+	}
+	return nums, pre
+}
+
+type githubRelease struct {
+	TagName     string `json:"tag_name"`
+	HTMLURL     string `json:"html_url"`
+	PublishedAt string `json:"published_at"`
+	Body        string `json:"body"`
+	Assets      []struct {
+		Name               string `json:"name"`
+		BrowserDownloadURL string `json:"browser_download_url"`
+	} `json:"assets"`
+}
+
+func Check(ctx context.Context, opts Options) (*CheckResult, error) {
+	opts = normalizeOptions(opts)
+	url := fmt.Sprintf("%s/repos/%s/releases/latest", opts.APIBase, opts.Repo)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("User-Agent", "antigravity-agent-bridge/"+normalizeVersion(opts.CurrentVersion))
+	if tok := githubToken(); tok != "" {
+		req.Header.Set("Authorization", "Bearer "+tok)
+	}
+
+	resp, err := opts.HTTPClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("request latest release: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return nil, fmt.Errorf("github release api %d: %s", resp.StatusCode, strings.TrimSpace(string(snippet)))
+	}
+
+	var rel githubRelease
+	if err := json.NewDecoder(resp.Body).Decode(&rel); err != nil {
+		return nil, fmt.Errorf("decode release metadata: %w", err)
+	}
+
+	cur := normalizeVersion(opts.CurrentVersion)
+	latest := normalizeVersion(rel.TagName)
+	suffix := fmt.Sprintf("-%s-%s.zip", opts.GOOS, opts.GOARCH)
+
+	res := &CheckResult{
+		Repo:           opts.Repo,
+		CurrentVersion: cur,
+		LatestVersion:  latest,
+		HasUpdate:      latest != "" && CompareVersions(cur, latest) < 0,
+		ReleaseURL:     rel.HTMLURL,
+		PublishedAt:    rel.PublishedAt,
+		Notes:          trimNotes(rel.Body),
+		CheckedAt:      time.Now(),
+	}
+	for _, a := range rel.Assets {
+		lower := strings.ToLower(a.Name)
+		if strings.HasSuffix(lower, suffix) && res.AssetURL == "" {
+			res.AssetName = a.Name
+			res.AssetURL = a.BrowserDownloadURL
+		} else if lower == "sha256sums.txt" {
+			res.ChecksumURL = a.BrowserDownloadURL
+		}
+	}
+	return res, nil
+}
+
+func Apply(ctx context.Context, opts Options, force bool) (*ApplyResult, error) {
+	res, _, err := applyWithCheck(ctx, opts, force)
+	return res, err
+}
+
+func applyWithCheck(ctx context.Context, opts Options, force bool) (*ApplyResult, *CheckResult, error) {
+	opts = normalizeOptions(opts)
+	checkRes, err := Check(ctx, opts)
+	if err != nil {
+		return nil, &CheckResult{
+			Repo:           opts.Repo,
+			CurrentVersion: normalizeVersion(opts.CurrentVersion),
+			CheckedAt:      time.Now(),
+			Error:          err.Error(),
+		}, err
+	}
+
+	pluginDir, err := ResolvePluginDir(opts.PluginDir, "")
+	if err != nil {
+		return nil, checkRes, err
+	}
+	if !checkRes.HasUpdate && !force {
+		return &ApplyResult{
+			Updated:     false,
+			FromVersion: checkRes.CurrentVersion,
+			ToVersion:   checkRes.LatestVersion,
+			PluginDir:   pluginDir,
+			Message:     fmt.Sprintf("Already up to date (v%s).", checkRes.CurrentVersion),
+		}, checkRes, nil
+	}
+	if checkRes.AssetURL == "" {
+		return nil, checkRes, fmt.Errorf("release v%s has no asset matching -%s-%s.zip", checkRes.LatestVersion, opts.GOOS, opts.GOARCH)
+	}
+
+	tmpDir, err := os.MkdirTemp("", "agent-bridge-update-*")
+	if err != nil {
+		return nil, checkRes, err
+	}
+	defer os.RemoveAll(tmpDir)
+
+	var expectedSHA string
+	if checkRes.ChecksumURL != "" {
+		sums, err := fetchText(ctx, opts.HTTPClient, checkRes.ChecksumURL, opts.CurrentVersion)
+		if err != nil {
+			return nil, checkRes, fmt.Errorf("download checksums: %w", err)
+		}
+		expectedSHA = lookupSHA256(sums, checkRes.AssetName)
+		if expectedSHA == "" {
+			return nil, checkRes, fmt.Errorf("checksum entry missing for %s", checkRes.AssetName)
+		}
+	}
+
+	zipPath := filepath.Join(tmpDir, checkRes.AssetName)
+	actualSHA, err := downloadFileWithSHA256(ctx, opts.HTTPClient, checkRes.AssetURL, zipPath, opts.CurrentVersion)
+	if err != nil {
+		return nil, checkRes, fmt.Errorf("download release archive: %w", err)
+	}
+	if expectedSHA != "" && !strings.EqualFold(actualSHA, expectedSHA) {
+		return nil, checkRes, fmt.Errorf("sha256 mismatch for %s: got %s, want %s", checkRes.AssetName, actualSHA, expectedSHA)
+	}
+
+	if err := extractPluginZip(zipPath, pluginDir); err != nil {
+		return nil, checkRes, fmt.Errorf("install archive to %s: %w", pluginDir, err)
+	}
+
+	return &ApplyResult{
+		Updated:         true,
+		FromVersion:     checkRes.CurrentVersion,
+		ToVersion:       checkRes.LatestVersion,
+		PluginDir:       pluginDir,
+		AssetName:       checkRes.AssetName,
+		SHA256:          actualSHA,
+		ChecksumChecked: expectedSHA != "",
+		RestartRequired: true,
+		Message:         fmt.Sprintf("Updated Antigravity Agent Bridge from v%s to v%s. Toggle the plugin off/on in Antigravity Plugins to reload.", checkRes.CurrentVersion, checkRes.LatestVersion),
+	}, checkRes, nil
+}
+
+// ResolvePluginDir determines the installed Antigravity plugin directory.
+func ResolvePluginDir(override, exePath string) (string, error) {
+	if strings.TrimSpace(override) != "" {
+		return filepath.Abs(override)
+	}
+	if exePath == "" {
+		exePath, _ = os.Executable()
+	}
+	if exePath != "" {
+		dir := filepath.Dir(exePath)
+		if strings.EqualFold(filepath.Base(dir), "bin") {
+			parent := filepath.Dir(dir)
+			if _, err := os.Stat(filepath.Join(parent, "plugin.json")); err == nil {
+				return parent, nil
+			}
+		}
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", fmt.Errorf("resolve home directory: %w", err)
+	}
+	return filepath.Join(home, ".gemini", "config", "plugins", "antigravity-agent-bridge"), nil
+}
+
+func githubToken() string {
+	for _, k := range []string{"AGENT_BRIDGE_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"} {
+		if v := strings.TrimSpace(os.Getenv(k)); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func trimNotes(s string) string {
+	s = strings.TrimSpace(s)
+	if utf8.RuneCountInString(s) <= maxNotesRunes {
+		return s
+	}
+	return string([]rune(s)[:maxNotesRunes]) + "..."
+}
+
+func fetchText(ctx context.Context, client *http.Client, url, curVersion string) (string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("User-Agent", "antigravity-agent-bridge/"+normalizeVersion(curVersion))
+	if tok := githubToken(); tok != "" {
+		req.Header.Set("Authorization", "Bearer "+tok)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("http %d", resp.StatusCode)
+	}
+	b, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	return string(b), err
+}
+
+func lookupSHA256(content, assetName string) string {
+	sc := bufio.NewScanner(strings.NewReader(content))
+	for sc.Scan() {
+		fields := strings.Fields(sc.Text())
+		if len(fields) < 2 {
+			continue
+		}
+		name := strings.TrimPrefix(fields[1], "*")
+		name = filepath.Base(name)
+		if strings.EqualFold(name, assetName) {
+			return strings.ToLower(fields[0])
+		}
+	}
+	return ""
+}
+
+func downloadFileWithSHA256(ctx context.Context, client *http.Client, url, destPath, curVersion string) (string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("User-Agent", "antigravity-agent-bridge/"+normalizeVersion(curVersion))
+	if tok := githubToken(); tok != "" {
+		req.Header.Set("Authorization", "Bearer "+tok)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("http %d", resp.StatusCode)
+	}
+
+	f, err := os.Create(destPath)
+	if err != nil {
+		return "", err
+	}
+	h := sha256.New()
+	_, copyErr := io.Copy(io.MultiWriter(f, h), resp.Body)
+	closeErr := f.Close()
+	if copyErr != nil {
+		return "", copyErr
+	}
+	if closeErr != nil {
+		return "", closeErr
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func extractPluginZip(zipPath, pluginDir string) error {
+	zr, err := zip.OpenReader(zipPath)
+	if err != nil {
+		return err
+	}
+	defer zr.Close()
+
+	absDest, err := filepath.Abs(pluginDir)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(absDest, 0o755); err != nil {
+		return err
+	}
+	destPrefix := absDest + string(filepath.Separator)
+
+	for _, f := range zr.File {
+		rel := filepath.Clean(strings.ReplaceAll(f.Name, "\\", "/"))
+		if rel == "." || rel == "" {
+			continue
+		}
+		if filepath.IsAbs(rel) || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return fmt.Errorf("unsafe archive path: %s", f.Name)
+		}
+		target := filepath.Join(absDest, rel)
+		if target != absDest && !strings.HasPrefix(target, destPrefix) {
+			return fmt.Errorf("archive path escapes target dir: %s", f.Name)
+		}
+		if f.FileInfo().IsDir() {
+			if err := os.MkdirAll(target, 0o755); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+			return err
+		}
+		if err := extractSingleFile(f, target); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func extractSingleFile(f *zip.File, target string) error {
+	rc, err := f.Open()
+	if err != nil {
+		return err
+	}
+	defer rc.Close()
+
+	tmpFile, err := os.CreateTemp(filepath.Dir(target), ".update-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmpFile.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	n, err := io.Copy(tmpFile, io.LimitReader(rc, maxZipFileSize+1))
+	if err != nil {
+		_ = tmpFile.Close()
+		return err
+	}
+	if n > maxZipFileSize {
+		_ = tmpFile.Close()
+		return fmt.Errorf("archive entry %s exceeds size limit", f.Name)
+	}
+	if mode := f.Mode(); mode != 0 {
+		_ = tmpFile.Chmod(mode)
+	}
+	if err := tmpFile.Close(); err != nil {
+		return err
+	}
+
+	if err := replaceFileAtomic(tmpPath, target); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
+}
+
+// replaceFileAtomic swaps tmpPath into target, falling back to a ".old" rename
+// so running Windows executables can be hot-replaced safely.
+func replaceFileAtomic(tmpPath, target string) error {
+	if err := os.Rename(tmpPath, target); err == nil {
+		return nil
+	}
+	oldPath := target + ".old"
+	_ = os.Remove(oldPath)
+	if err := os.Rename(target, oldPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if err := os.Rename(tmpPath, target); err != nil {
+		// Best-effort rollback of the original file.
+		_ = os.Rename(oldPath, target)
+		return err
+	}
+	return nil
+}

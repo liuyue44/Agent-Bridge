@@ -116,6 +116,21 @@ export interface ExtStatus {
   path: string;
 }
 
+export interface UpdateStatus {
+  repo: string;
+  currentVersion: string;
+  latestVersion?: string;
+  hasUpdate: boolean;
+  releaseUrl?: string;
+  assetName?: string;
+  publishedAt?: string;
+  notes?: string;
+  appliedVersion?: string;
+  restartRequired?: boolean;
+  checkedAt?: string;
+  error?: string;
+}
+
 export interface HistoryMessage {
   role: "user" | "assistant" | "thinking" | "tool";
   text: string;
@@ -133,4 +148,5 @@ export interface SnapshotPayload {
   models?: Partial<Record<AgentKind, ModelInfo[]>>;
   health?: AgentHealth[];
   extensions?: ExtStatus[];
+  update?: UpdateStatus;
 }

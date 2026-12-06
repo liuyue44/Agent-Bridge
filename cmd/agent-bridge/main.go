@@ -12,6 +12,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/antigravity/agent-bridge/internal/adapter/codex"
 	"github.com/antigravity/agent-bridge/internal/adapter/pifamily"
@@ -20,9 +21,10 @@ import (
 	"github.com/antigravity/agent-bridge/internal/ipc"
 	"github.com/antigravity/agent-bridge/internal/mcp"
 	"github.com/antigravity/agent-bridge/internal/ui"
+	"github.com/antigravity/agent-bridge/internal/updater"
 )
 
-const version = "0.2.1"
+const version = "0.2.2"
 
 func main() {
 	args := os.Args[1:]
@@ -36,6 +38,11 @@ func main() {
 			os.Exit(runModels(args[1:]))
 		case "health":
 			os.Exit(runHealth())
+		case "update":
+			os.Exit(runUpdate(args[1:]))
+		case "version", "-v", "--version":
+			fmt.Printf("v%s\n", version)
+			os.Exit(0)
 		case "serve-mcp":
 			args = args[1:]
 		}
@@ -87,7 +94,8 @@ func runServeMCP(args []string) (code int) {
 	defer hub.Close()
 
 	srv := mcp.NewServer("antigravity-agent-bridge", version, ui.HTML)
-	mcp.RegisterBridgeTools(srv, hub)
+	upd := updater.NewManager(updater.Options{CurrentVersion: version})
+	mcp.RegisterBridgeTools(srv, hub, upd)
 
 	if err := srv.Serve(ctx, os.Stdin, os.Stdout); err != nil && ctx.Err() == nil {
 		fmt.Fprintf(os.Stderr, "[agent-bridge] mcp error: %v\n", err)
@@ -96,16 +104,96 @@ func runServeMCP(args []string) (code int) {
 	return 0
 }
 
+const (
+	defaultWaitTimeoutSec     = 1800
+	defaultWaitMaxResultChars = 12000
+)
+
+type waitTaskOutput struct {
+	ID              string          `json:"id"`
+	Agent           core.AgentKind  `json:"agent"`
+	SessionKey      core.SessionKey `json:"sessionKey"`
+	SessionID       string          `json:"sessionId,omitempty"`
+	Alias           string          `json:"alias,omitempty"`
+	Status          core.TaskStatus `json:"status"`
+	Prompt          string          `json:"prompt,omitempty"`
+	Result          string          `json:"result,omitempty"`
+	ResultTruncated bool            `json:"resultTruncated,omitempty"`
+	GeneratedImages []string        `json:"generatedImages,omitempty"`
+	Error           string          `json:"error,omitempty"`
+}
+
+type waitCLIOutput struct {
+	Tasks    []waitTaskOutput `json:"tasks"`
+	TimedOut bool             `json:"timedOut,omitempty"`
+	Error    string           `json:"error,omitempty"`
+}
+
+func truncateHeadTailRunes(s string, maxChars int) (string, bool) {
+	if maxChars <= 0 {
+		return s, false
+	}
+	total := utf8.RuneCountInString(s)
+	if total <= maxChars {
+		return s, false
+	}
+	r := []rune(s)
+	tail := maxChars / 4
+	if tail > 3000 {
+		tail = 3000
+	}
+	head := maxChars - tail
+	if head <= 0 {
+		return string(r[:maxChars]), true
+	}
+	omitted := total - head - tail
+	return fmt.Sprintf("%s\n...[truncated %d chars; call agent_get_task(task_id) for full output]...\n%s",
+		string(r[:head]), omitted, string(r[total-tail:])), true
+}
+
+func formatWaitOutput(resp *ipc.WaitResponse, includePrompt bool, maxResultChars int) waitCLIOutput {
+	out := waitCLIOutput{
+		Tasks:    make([]waitTaskOutput, 0, len(resp.Tasks)),
+		TimedOut: resp.TimedOut,
+		Error:    resp.Error,
+	}
+	for _, t := range resp.Tasks {
+		if t == nil {
+			continue
+		}
+		res, truncated := truncateHeadTailRunes(t.Result, maxResultChars)
+		item := waitTaskOutput{
+			ID:              t.ID,
+			Agent:           t.Agent,
+			SessionKey:      t.SessionKey,
+			SessionID:       t.SessionID,
+			Alias:           t.Alias,
+			Status:          t.Status,
+			Result:          res,
+			ResultTruncated: truncated,
+			GeneratedImages: t.GeneratedImages,
+			Error:           t.Error,
+		}
+		if includePrompt {
+			item.Prompt = t.Prompt
+		}
+		out.Tasks = append(out.Tasks, item)
+	}
+	return out
+}
+
 func runWait(args []string) int {
 	fs := flag.NewFlagSet("wait", flag.ExitOnError)
 	mode := fs.String("mode", "all", "wait mode: all or any")
-	timeoutSec := fs.Int("timeout", 600, "timeout in seconds")
+	timeoutSec := fs.Int("timeout", defaultWaitTimeoutSec, "timeout in seconds")
+	includePrompt := fs.Bool("include-prompt", false, "include original dispatch prompt in output")
+	maxResultChars := fs.Int("max-result-chars", defaultWaitMaxResultChars, "max runes per task result (0 disables truncation)")
 	pipeAddr := fs.String("pipe", ipc.DefaultEndpoint(), "local Named Pipe / Unix socket endpoint")
 	_ = fs.Parse(args)
 
 	ids := fs.Args()
 	if len(ids) == 0 {
-		fmt.Fprintln(os.Stderr, "usage: agent-bridge wait [--mode all|any] [--timeout 600] <task_id> [task_id...]")
+		fmt.Fprintln(os.Stderr, "usage: agent-bridge wait [--mode all|any] [--timeout 1800] [--max-result-chars 12000] [--include-prompt] <task_id> [task_id...]")
 		return 2
 	}
 
@@ -118,8 +206,8 @@ func runWait(args []string) int {
 		return 1
 	}
 	enc := json.NewEncoder(os.Stdout)
-	enc.SetIndent("", "  ")
-	_ = enc.Encode(resp)
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode(formatWaitOutput(resp, *includePrompt, *maxResultChars))
 	if resp.TimedOut || resp.Error != "" {
 		return 1
 	}
@@ -202,6 +290,44 @@ func runHealth() int {
 		out = append(out, item)
 	}
 	b, _ := json.MarshalIndent(out, "", "  ")
+	fmt.Println(string(b))
+	return 0
+}
+
+func runUpdate(args []string) int {
+	fs := flag.NewFlagSet("update", flag.ExitOnError)
+	checkOnly := fs.Bool("check", false, "only check if an upstream update is available")
+	force := fs.Bool("force", false, "reinstall latest release even when already up to date")
+	repo := fs.String("repo", "", "GitHub repository in owner/name format (default "+updater.DefaultRepo+")")
+	pluginDir := fs.String("plugin-dir", "", "target plugin installation directory (auto-detected when omitted)")
+	timeoutSec := fs.Int("timeout", 90, "network timeout in seconds")
+	_ = fs.Parse(args)
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(*timeoutSec)*time.Second)
+	defer cancel()
+
+	opts := updater.Options{
+		Repo:           *repo,
+		CurrentVersion: version,
+		PluginDir:      *pluginDir,
+	}
+	if *checkOnly {
+		res, err := updater.Check(ctx, opts)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "update check failed: %v\n", err)
+			return 1
+		}
+		b, _ := json.MarshalIndent(res, "", "  ")
+		fmt.Println(string(b))
+		return 0
+	}
+
+	res, err := updater.Apply(ctx, opts, *force)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "update failed: %v\n", err)
+		return 1
+	}
+	b, _ := json.MarshalIndent(res, "", "  ")
 	fmt.Println(string(b))
 	return 0
 }

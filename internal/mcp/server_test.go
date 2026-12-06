@@ -14,7 +14,7 @@ func TestServerHandshakeAndResources(t *testing.T) {
 	store := core.NewStore(t.TempDir())
 	hub := core.NewHub(core.NewRegistry(), store)
 	srv := NewServer("test-bridge", "0.1.0", func() string { return "<html>ok</html>" })
-	RegisterBridgeTools(srv, hub)
+	RegisterBridgeTools(srv, hub, nil)
 
 	input := strings.Join([]string{
 		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}`,
@@ -41,8 +41,8 @@ func TestServerHandshakeAndResources(t *testing.T) {
 	if err := json.Unmarshal([]byte(lines[1]), &listResp); err != nil {
 		t.Fatalf("unmarshal tools/list: %v", err)
 	}
-	if len(listResp.Result.Tools) != 13 {
-		t.Fatalf("expected 13 registered tools (6 model + 7 app-only), got %d", len(listResp.Result.Tools))
+	if len(listResp.Result.Tools) != 14 {
+		t.Fatalf("expected 14 registered tools (6 model + 8 app-only), got %d", len(listResp.Result.Tools))
 	}
 	auxCount := 0
 	for _, tool := range listResp.Result.Tools {
@@ -57,5 +57,110 @@ func TestServerHandshakeAndResources(t *testing.T) {
 	}
 	if !strings.Contains(lines[2], "text/html;profile=mcp-app") || !strings.Contains(lines[2], "<html>ok</html>") {
 		t.Fatalf("unexpected resource response: %s", lines[2])
+	}
+}
+
+func TestModelToolsReturnCompactPayloads(t *testing.T) {
+	store := core.NewStore(t.TempDir())
+	longTitle := strings.Repeat("测", 150)
+	longPrompt := strings.Repeat("P", 500)
+	longResult := strings.Repeat("结", 300)
+	store.UpsertSession(core.SessionInfo{
+		Key:         "codex:s1",
+		Agent:       core.AgentCodex,
+		SessionID:   "s1",
+		Title:       longTitle,
+		Mode:        core.ModeManaged,
+		Status:      core.TaskCompleted,
+		SessionFile: "/tmp/secret-ui-only.jsonl",
+		MemoryMB:    512,
+	})
+	store.PutTask(&core.TaskRecord{
+		ID:         "tsk_1",
+		Agent:      core.AgentCodex,
+		SessionKey: "codex:s1",
+		SessionID:  "s1",
+		Prompt:     longPrompt,
+		Status:     core.TaskCompleted,
+		Result:     longResult,
+	})
+
+	hub := core.NewHub(core.NewRegistry(), store)
+	srv := NewServer("test-bridge", "0.2.2", func() string { return "<html>ok</html>" })
+	RegisterBridgeTools(srv, hub, nil)
+
+	input := strings.Join([]string{
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"agent_open_board","arguments":{"session_key":"codex:s1"}}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"agent_list_sessions","arguments":{}}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"agent_get_task","arguments":{"task_id":"tsk_1"}}}`,
+		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"agent_get_task","arguments":{}}}`,
+	}, "\n") + "\n"
+
+	var out bytes.Buffer
+	if err := srv.Serve(context.Background(), strings.NewReader(input), &out); err != nil {
+		t.Fatalf("serve error: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	if len(lines) != 4 {
+		t.Fatalf("expected 4 responses, got %d", len(lines))
+	}
+
+	type toolResp struct {
+		ID     int        `json:"id"`
+		Result ToolResult `json:"result"`
+	}
+	byID := make(map[int]ToolResult, len(lines))
+	for _, line := range lines {
+		var r toolResp
+		if err := json.Unmarshal([]byte(line), &r); err != nil {
+			t.Fatalf("unmarshal tool response: %v", err)
+		}
+		byID[r.ID] = r.Result
+	}
+
+	// 1. agent_open_board: only focusSessionKey in structuredContent, no heavy snapshot.
+	openResp := byID[1]
+	sc, ok := openResp.StructuredContent.(map[string]any)
+	if !ok || sc["focusSessionKey"] != "codex:s1" {
+		t.Fatalf("expected focusSessionKey=codex:s1, got %#v", openResp.StructuredContent)
+	}
+	if _, hasSessions := sc["sessions"]; hasSessions {
+		t.Fatalf("agent_open_board must not embed full sessions snapshot in model result")
+	}
+	if _, hasModels := sc["models"]; hasModels {
+		t.Fatalf("agent_open_board must not embed full models catalog in model result")
+	}
+
+	// 2. agent_list_sessions: compact text only, no structuredContent duplication, no UI-only fields.
+	sessResp := byID[2]
+	if sessResp.StructuredContent != nil {
+		t.Fatalf("expected nil structuredContent for agent_list_sessions, got %#v", sessResp.StructuredContent)
+	}
+	sessText := sessResp.Content[0].Text
+	if strings.Contains(sessText, "sessionFile") || strings.Contains(sessText, "memoryMb") {
+		t.Fatalf("unexpected UI-only fields in session summary: %s", sessText)
+	}
+	if strings.Contains(sessText, longTitle) {
+		t.Fatalf("expected long title to be truncated")
+	}
+
+	// 3. agent_get_task (single): omits prompt by default, keeps full result, nil structuredContent.
+	taskResp := byID[3]
+	if taskResp.StructuredContent != nil {
+		t.Fatalf("expected nil structuredContent for agent_get_task")
+	}
+	taskText := taskResp.Content[0].Text
+	if strings.Contains(taskText, longPrompt) {
+		t.Fatalf("agent_get_task should omit prompt by default")
+	}
+	if !strings.Contains(taskText, longResult) {
+		t.Fatalf("agent_get_task single lookup should keep full result")
+	}
+
+	// 4. agent_get_task (list): previews truncated result, omits prompt.
+	listResp := byID[4]
+	listText := listResp.Content[0].Text
+	if !strings.Contains(listText, `"resultTruncated":true`) || strings.Contains(listText, longResult) {
+		t.Fatalf("expected truncated preview in task list: %s", listText)
 	}
 }
