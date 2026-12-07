@@ -564,7 +564,11 @@ export function AppView() {
 
   const [sessions, setSessions] = useState<SessionInfo[]>([]);
   const [tasks, setTasks] = useState<TaskRecord[]>([]);
-  const [policy, setPolicy] = useState<ResourcePolicy>({ softWarnMb: 1536, hardLimitMb: 0 });
+  const [policy, setPolicy] = useState<ResourcePolicy>({
+    softWarnMb: 1536,
+    hardLimitMb: 0,
+    waitTimeoutSec: 1800,
+  });
   const [modelsByAgent, setModelsByAgent] = useState<Partial<Record<AgentKind, ModelInfo[]>>>({});
   const [health, setHealth] = useState<AgentHealth[]>([]);
   const [extensions, setExtensions] = useState<ExtStatus[]>([]);
@@ -708,7 +712,7 @@ export function AppView() {
   }, []);
 
   useEffect(() => {
-    const app = new App({ name: "Antigravity Agent Bridge", version: "0.3.4" }, {});
+    const app = new App({ name: "Antigravity Agent Bridge", version: "0.3.5" }, {});
     appRef.current = app;
     receivedSnapshotRef.current = false;
     let alive = true;
@@ -1284,9 +1288,10 @@ export function AppView() {
         action: "set_policy",
         softWarnMb: next.softWarnMb,
         hardLimitMb: next.hardLimitMb,
+        waitTimeoutSec: next.waitTimeoutSec || 1800,
       });
       if (res?.policy) setPolicy(res.policy);
-      flash("单会话内存策略已保存");
+      flash("运行策略已保存");
     } catch (err: any) {
       flash(`策略更新失败: ${err?.message || err}`);
     }
@@ -1977,7 +1982,7 @@ export function AppView() {
                               : "completed"
                         }`}
                       />
-                      <strong>v{updateInfo?.currentVersion || "0.3.4"}</strong>
+                      <strong>v{updateInfo?.currentVersion || "0.3.5"}</strong>
                       {updateInfo?.restartRequired && updateInfo.appliedVersion ? (
                         <span className="mono-metric" style={{ color: "var(--ok, #34d399)" }}>
                           已安装 v{updateInfo.appliedVersion}（请开关插件重载）
@@ -2050,7 +2055,7 @@ export function AppView() {
                 )}
 
                 <div className="sess-group-title" style={{ paddingLeft: 0 }}>
-                  单 Agent 会话进程树内存策略（含嵌套子代理）
+                  会话进程树内存与 wait 等待策略
                 </div>
                 <div className="control-row">
                   <div className="field" style={{ flex: 1 }}>
@@ -2084,6 +2089,23 @@ export function AppView() {
                       <option value={4096}>4096 MB</option>
                     </select>
                   </div>
+                </div>
+                <div className="field">
+                  <label>wait 默认等待超时（派发时自动附带 --timeout 并同步通知主控）</label>
+                  <select
+                    className="select"
+                    value={policy.waitTimeoutSec || 1800}
+                    onChange={(e) =>
+                      handleUpdatePolicy({ ...policy, waitTimeoutSec: Number(e.target.value) })
+                    }
+                  >
+                    <option value={300}>300 秒（5 分钟）</option>
+                    <option value={600}>600 秒（10 分钟）</option>
+                    <option value={1800}>1800 秒（30 分钟，默认）</option>
+                    <option value={3600}>3600 秒（60 分钟）</option>
+                    <option value={7200}>7200 秒（2 小时）</option>
+                    <option value={14400}>14400 秒（4 小时）</option>
+                  </select>
                 </div>
 
                 <div className="sess-group-title" style={{ paddingLeft: 0 }}>
@@ -2223,9 +2245,12 @@ export function AppView() {
                   <div className="guide-item">
                     <div className="guide-item-head">
                       <strong>3. <code>agent-bridge wait</code> 零轮询唤醒</strong>
+                      <span className="proc-pill">
+                        默认超时 {Math.round((policy.waitTimeoutSec || 1800) / 60)} 分钟
+                      </span>
                     </div>
                     <div className="guide-item-body">
-                      派发任务后主控会在后台执行本地 <code>wait</code> 命令并挂起（<strong>0 Token 消耗、不是卡死</strong>），任务完成自动唤醒；若想免每次终端审批，可将以下二进制路径加入 Antigravity 终端白名单，或直接告知主控“后台放养不用等”。
+                      派发任务后主控会在后台执行本地 <code>wait</code> 命令并挂起（<strong>0 Token 消耗、不是卡死</strong>），任务完成自动唤醒；等待超时可在右上角「设置」中随时调整（自动生效并同步主控）。若想免每次终端审批，可将以下二进制路径加入 Antigravity 终端白名单，或直接告知主控“后台放养不用等”。
                     </div>
                     {exePath && (
                       <div className="guide-code-row">

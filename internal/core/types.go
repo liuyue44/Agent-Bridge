@@ -38,9 +38,12 @@ func MakeSessionKey(agent AgentKind, sessionID string) SessionKey {
 	return SessionKey(string(agent) + ":" + sessionID)
 }
 
+const DefaultWaitTimeoutSec = 1800
+
 type ResourcePolicy struct {
-	SoftWarnMB  int `json:"softWarnMb"`  // UI highlight threshold per session process tree (default 1536)
-	HardLimitMB int `json:"hardLimitMb"` // optional per-session process-tree memory cap (0 = monitor & tree-kill only)
+	SoftWarnMB     int `json:"softWarnMb"`               // UI highlight threshold per session process tree (default 1536)
+	HardLimitMB    int `json:"hardLimitMb"`              // optional per-session process-tree memory cap (0 = monitor & tree-kill only)
+	WaitTimeoutSec int `json:"waitTimeoutSec,omitempty"` // default agent-bridge wait timeout in seconds (default 1800)
 }
 
 type SubagentInfo struct {

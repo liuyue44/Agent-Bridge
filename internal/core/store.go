@@ -63,7 +63,7 @@ func NewStore(dataDir string) *Store {
 		owned:        make(map[SessionKey]bool),
 		tasks:        make(map[string]*TaskRecord),
 		sessEvents:   make(map[SessionKey][]Event),
-		policy:       ResourcePolicy{SoftWarnMB: 1536, HardLimitMB: 0},
+		policy:       ResourcePolicy{SoftWarnMB: 1536, HardLimitMB: 0, WaitTimeoutSec: DefaultWaitTimeoutSec},
 		stateVersion: 1,
 		notifyCh:     make(chan struct{}),
 	}
@@ -131,6 +131,15 @@ func (s *Store) SetPolicy(p ResourcePolicy) ResourcePolicy {
 	}
 	if p.HardLimitMB < 0 {
 		p.HardLimitMB = 0
+	}
+	if p.WaitTimeoutSec <= 0 {
+		if s.policy.WaitTimeoutSec > 0 {
+			p.WaitTimeoutSec = s.policy.WaitTimeoutSec
+		} else {
+			p.WaitTimeoutSec = DefaultWaitTimeoutSec
+		}
+	} else {
+		p.WaitTimeoutSec = min(max(p.WaitTimeoutSec, 30), 86400)
 	}
 	s.policy = p
 	s.stateChangedLocked()
@@ -680,7 +689,11 @@ func (s *Store) load() {
 		}
 	}
 	if st.Policy != nil {
-		s.policy = *st.Policy
+		pol := *st.Policy
+		if pol.WaitTimeoutSec <= 0 {
+			pol.WaitTimeoutSec = DefaultWaitTimeoutSec
+		}
+		s.policy = pol
 	}
 	s.onboardingVersion = st.OnboardingVersion
 	for _, t := range st.Tasks {

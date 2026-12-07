@@ -325,3 +325,29 @@ func TestNormalizeRequestPathsExpandsTilde(t *testing.T) {
 		t.Fatalf("AddDirs = %+v", req.AddDirs)
 	}
 }
+
+func TestWaitTimeoutPolicyPersistence(t *testing.T) {
+	dir := t.TempDir()
+	store := NewStore(dir)
+	if got := store.Policy().WaitTimeoutSec; got != DefaultWaitTimeoutSec {
+		t.Fatalf("default WaitTimeoutSec = %d, want %d", got, DefaultWaitTimeoutSec)
+	}
+	pol := store.SetPolicy(ResourcePolicy{SoftWarnMB: 2048, HardLimitMB: 0, WaitTimeoutSec: 3600})
+	if pol.WaitTimeoutSec != 3600 {
+		t.Fatalf("updated WaitTimeoutSec = %d, want 3600", pol.WaitTimeoutSec)
+	}
+	// Updating memory policy with WaitTimeoutSec=0 preserves the configured timeout.
+	pol2 := store.SetPolicy(ResourcePolicy{SoftWarnMB: 1024, HardLimitMB: 2048})
+	if pol2.WaitTimeoutSec != 3600 {
+		t.Fatalf("preserved WaitTimeoutSec = %d, want 3600", pol2.WaitTimeoutSec)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatalf("close store: %v", err)
+	}
+
+	reloaded := NewStore(dir)
+	defer reloaded.Close()
+	if got := reloaded.Policy().WaitTimeoutSec; got != 3600 {
+		t.Fatalf("reloaded WaitTimeoutSec = %d, want 3600", got)
+	}
+}

@@ -343,15 +343,23 @@ func RegisterBridgeTools(s *Server, hub *core.Hub, upd *updater.Manager) {
 			if err != nil {
 				return nil, err
 			}
+			waitTimeout := hub.Store.Policy().WaitTimeoutSec
+			if waitTimeout <= 0 {
+				waitTimeout = core.DefaultWaitTimeoutSec
+			}
 			waitCmd := fmt.Sprintf(`"%s" wait %s`, exePath, task.ID)
+			if waitTimeout != core.DefaultWaitTimeoutSec {
+				waitCmd = fmt.Sprintf(`"%s" wait --timeout %d %s`, exePath, waitTimeout, task.ID)
+			}
 			payload := map[string]any{
-				"taskId":      task.ID,
-				"agent":       task.Agent,
-				"sessionKey":  task.SessionKey,
-				"sessionId":   task.SessionID,
-				"mode":        task.Mode,
-				"status":      task.Status,
-				"waitCommand": waitCmd,
+				"taskId":         task.ID,
+				"agent":          task.Agent,
+				"sessionKey":     task.SessionKey,
+				"sessionId":      task.SessionID,
+				"mode":           task.Mode,
+				"status":         task.Status,
+				"waitCommand":    waitCmd,
+				"waitTimeoutSec": waitTimeout,
 			}
 			if task.Alias != "" {
 				payload["alias"] = task.Alias
@@ -626,8 +634,9 @@ func RegisterBridgeTools(s *Server, hub *core.Hub, upd *updater.Manager) {
 				Message     string            `json:"message"`
 				Model       string            `json:"model"`
 				Reasoning   string            `json:"reasoning"`
-				SoftWarnMB  int               `json:"softWarnMb"`
-				HardLimitMB int               `json:"hardLimitMb"`
+				SoftWarnMB     int               `json:"softWarnMb"`
+				HardLimitMB    int               `json:"hardLimitMb"`
+				WaitTimeoutSec int               `json:"waitTimeoutSec"`
 			}
 			if err := json.Unmarshal(raw, &in); err != nil {
 				return nil, err
@@ -658,8 +667,9 @@ func RegisterBridgeTools(s *Server, hub *core.Hub, upd *updater.Manager) {
 			}
 			if in.Action == "set_policy" {
 				pol := hub.Store.SetPolicy(core.ResourcePolicy{
-					SoftWarnMB:  in.SoftWarnMB,
-					HardLimitMB: in.HardLimitMB,
+					SoftWarnMB:     in.SoftWarnMB,
+					HardLimitMB:    in.HardLimitMB,
+					WaitTimeoutSec: in.WaitTimeoutSec,
 				})
 				return TextResult("ok", map[string]any{"policy": pol}), nil
 			}

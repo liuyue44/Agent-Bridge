@@ -2,6 +2,14 @@
 
 本文件记录 **Antigravity Agent Bridge** 各版本的主要功能更新与问题修复。
 
+## v0.3.5 (2026-12-07)
+
+### 新增功能
+- **看板可视化配置 `wait` 默认等待超时**：在右侧看板「设置（⚙）」新增 `wait 默认等待超时` 下拉框（支持 `5 / 10 / 30 / 60 / 120 / 240 分钟`，持久化保存至 `bridge-state.json`）。
+- **主控自动同步超时参数**：修改后 `agent_dispatch` 返回的 `waitCommand` 自动附带 `--timeout <秒>` 并新增 `waitTimeoutSec` 字段，内置规则自动引导主控对齐 `NotificationTimeoutSeconds`；首次使用弹窗同步展示当前默认等待超时并提示可在设置中调整。
+
+---
+
 ## v0.3.4 (2026-12-07)
 
 ### 问题修复（Windows & macOS）

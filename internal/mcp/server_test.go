@@ -201,4 +201,9 @@ func TestAppOnboardingDismissFlow(t *testing.T) {
 	if r3["onboardingSeen"] != true {
 		t.Fatalf("expected persisted onboardingSeen=true in next snapshot, got %#v", r3)
 	}
+	r4 := call(`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"app_control","arguments":{"action":"set_policy","softWarnMb":1536,"hardLimitMb":0,"waitTimeoutSec":3600}}}`)
+	pol, ok := r4["policy"].(map[string]any)
+	if !ok || pol["waitTimeoutSec"] != float64(3600) {
+		t.Fatalf("expected waitTimeoutSec=3600 in set_policy response, got %#v", r4)
+	}
 }

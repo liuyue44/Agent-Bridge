@@ -5,6 +5,7 @@ export type TaskStatus = "queued" | "running" | "completed" | "failed" | "aborte
 export interface ResourcePolicy {
   softWarnMb: number;
   hardLimitMb: number;
+  waitTimeoutSec?: number;
 }
 
 export interface SubagentInfo {

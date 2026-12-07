@@ -228,11 +228,12 @@ pwsh -NoProfile -File .\scripts\build-install.ps1 -SkipInstall
 派发任务后，主控会在后台执行一条 `agent-bridge wait <task_id>` 命令并立即挂起，这是插件的**零轮询唤醒机制**，不是卡死：
 
 - **为什么这样设计**：`wait` 只通过本机 Named Pipe（Windows）或 Unix Domain Socket（macOS）阻塞等待任务完成，不联网、不改文件、几乎不占 CPU，且能让 Antigravity 主控在等待期间 **0 Token 消耗**；任务完成后自动退出并把精简结果交回主控继续后续步骤。
-- **怎么修改等待超时时间**（默认 `1800` 秒 = 30 分钟；注意 `wait --timeout` 与 `run_command` 的 `NotificationTimeoutSeconds` 需同步调整）：
+- **怎么修改等待超时时间**（默认 `1800` 秒 = 30 分钟）：
+  - **看板直接改（推荐，持久化不丢失）**：打开右侧看板右上角「设置（⚙）」，在 **wait 默认等待超时** 下拉框选择 `5 / 10 / 30 / 60 / 120 / 240 分钟`；保存后 `agent_dispatch` 返回的 `waitCommand` 会自动附带 `--timeout <秒>` 并下发 `waitTimeoutSec`，主控会同步对齐 `NotificationTimeoutSeconds`；
   - **单次临时改**：派发任务时直接说明，例如“派给 Codex 重构，等待超时设成 3600 秒（或 300 秒）”；
-  - **长期改默认值（推荐，更新插件不丢失）**：在个人全局规则 `~/.gemini/GEMINI.md` 中加上：
+  - **全局规则自定义**：如需非预设秒数，可在 `~/.gemini/GEMINI.md` 中覆盖：
     ```markdown
-    调用 `agent-bridge wait` 等待任务时，统一传入 `--timeout 3600`（按需修改秒数），并将后台 `run_command` 的 `NotificationTimeoutSeconds` 同步设为 `3600`。
+    调用 `agent-bridge wait` 等待任务时，统一传入 `--timeout 900`（按需修改秒数），并将后台 `run_command` 的 `NotificationTimeoutSeconds` 同步设为 `900`。
     ```
   - **命令行手动等待**：直接传 `--timeout <秒>`，例如：
     ```bash
