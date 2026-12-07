@@ -249,3 +249,49 @@ func TestDefaultWorkspaceAndCollectGeneratedImages(t *testing.T) {
 		t.Fatalf("expected copied image bytes, got %q err=%v", string(data), err)
 	}
 }
+
+func TestExpandTildeAndConfigModelFallback(t *testing.T) {
+	userHome, err := os.UserHomeDir()
+	if err != nil || userHome == "" {
+		t.Skip("no user home dir")
+	}
+	if got := expandTilde("~/codex-work"); got != filepath.Join(userHome, "codex-work") {
+		t.Fatalf("expandTilde(~/codex-work) = %q, want %q", got, filepath.Join(userHome, "codex-work"))
+	}
+
+	// Even without models_cache.json, model_catalog_json, or a codex binary on PATH,
+	// the configured default model in config.toml must still appear.
+	home := t.TempDir()
+	t.Setenv("CODEX_HOME", home)
+	t.Setenv("CODEX_CLI_PATH", "")
+	t.Setenv("LOCALAPPDATA", "")
+	t.Setenv("PATH", t.TempDir())
+	_ = os.WriteFile(filepath.Join(home, "config.toml"), []byte("model = \"custom-proxy-model\"\nmodel_reasoning_effort = \"high\"\n"), 0o644)
+
+	models, err := New().ListModels(context.Background(), true)
+	if err != nil || len(models) != 1 || models[0].ID != "custom-proxy-model" || !models[0].IsDefault || models[0].DefaultReasoning != "high" {
+		t.Fatalf("expected fallback config model, got %+v err=%v", models, err)
+	}
+}
+
+func TestParseAppServerModelList(t *testing.T) {
+	raw := []byte(`{"data":[` +
+		`{"id":"gpt-6-astra","model":"gpt-6-astra","displayName":"GPT-6-Astra","hidden":false,"isDefault":true,"defaultReasoningEffort":"medium","supportedReasoningEfforts":[{"reasoningEffort":"low"},{"reasoningEffort":"high"},{"reasoningEffort":"max"}]},` +
+		`{"id":"internal-hidden","model":"internal-hidden","displayName":"Hidden","hidden":true,"isDefault":false},` +
+		`{"id":"gpt-5.4","model":"gpt-5.4","displayName":"GPT-5.4","hidden":false,"isDefault":false,"defaultReasoningEffort":"medium","supportedReasoningEfforts":[{"reasoningEffort":"low"},{"reasoningEffort":"high"}]}` +
+		`]}`)
+
+	models, err := parseAppServerModelList(raw, codexConfig{model: "gpt-5.4", reasoning: "high"})
+	if err != nil {
+		t.Fatalf("parseAppServerModelList: %v", err)
+	}
+	if len(models) != 2 {
+		t.Fatalf("expected 2 visible models (hidden skipped), got %+v", models)
+	}
+	if models[0].ID != "gpt-6-astra" || models[0].IsDefault || len(models[0].ReasoningLevels) != 3 {
+		t.Fatalf("unexpected first model: %+v", models[0])
+	}
+	if models[1].ID != "gpt-5.4" || !models[1].IsDefault || models[1].DefaultReasoning != "high" {
+		t.Fatalf("expected cfg.model/cfg.reasoning to override default, got %+v", models[1])
+	}
+}

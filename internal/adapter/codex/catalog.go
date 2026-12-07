@@ -2,6 +2,7 @@ package codex
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -9,6 +10,7 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"sort"
@@ -18,16 +20,23 @@ import (
 	"time"
 
 	"github.com/antigravity/agent-bridge/internal/core"
+	"github.com/antigravity/agent-bridge/internal/envpath"
+	"github.com/antigravity/agent-bridge/internal/proclimit"
 	"github.com/klauspost/compress/zstd"
 )
 
-const modelCacheTTL = 5 * time.Minute
+const (
+	modelCacheTTL    = 5 * time.Minute
+	rpcModelCacheTTL = 60 * time.Minute
+)
 
 type modelCache struct {
-	mu      sync.Mutex
-	home    string
-	models  []core.ModelInfo
-	expires time.Time
+	mu          sync.Mutex
+	home        string
+	cfgModTime  time.Time
+	cfgSize     int64
+	models      []core.ModelInfo
+	expires     time.Time
 }
 
 type rolloutCache struct {
@@ -95,7 +104,7 @@ func DefaultWorkspace(home string) string {
 				continue
 			}
 			if key, val, ok := strings.Cut(line, "="); ok && strings.TrimSpace(key) == "projectlessWorkspaceRoot" {
-				if p := configString(val); p != "" {
+				if p := expandTilde(configString(val)); p != "" {
 					return p
 				}
 			}
@@ -146,14 +155,32 @@ func readCatalog(path string) ([]catalogModel, error) {
 	return catalog.Models, nil
 }
 
-func loadModels(home string) ([]core.ModelInfo, error) {
+func expandTilde(p string) string {
+	p = strings.TrimSpace(p)
+	if p == "" || p[0] != '~' {
+		return p
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return p
+	}
+	if p == "~" {
+		return home
+	}
+	if p[1] == '/' || p[1] == '\\' {
+		return filepath.Join(home, filepath.FromSlash(p[2:]))
+	}
+	return p
+}
+
+func loadModels(ctx context.Context, home string) ([]core.ModelInfo, bool, error) {
 	cfg, err := readConfig(home)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	var paths []string
 	if cfg.catalog != "" {
-		path := cfg.catalog
+		path := expandTilde(cfg.catalog)
 		if !filepath.IsAbs(path) {
 			path = filepath.Join(home, path)
 		}
@@ -196,10 +223,177 @@ func loadModels(home string) ([]core.ModelInfo, error) {
 			models = append(models, model)
 		}
 	}
+
+	// Fallback to official `codex app-server` model/list RPC only when no local catalog
+	// or models_cache.json is present (standard for fresh macOS/Windows installs).
+	usedRPC := false
 	if len(models) == 0 {
-		return nil, catalogErr
+		usedRPC = true
+		if rpcModels, rpcErr := queryAppServerModels(ctx, cfg); rpcErr == nil && len(rpcModels) > 0 {
+			models = rpcModels
+			for _, m := range models {
+				seen[m.ID] = true
+			}
+		}
 	}
-	return models, nil
+
+	// Always preserve the user's configured default model from config.toml even when
+	// using a custom/proxy model slug absent from upstream catalogs.
+	if cfg.model != "" && !seen[cfg.model] {
+		for i := range models {
+			models[i].IsDefault = false
+		}
+		models = append([]core.ModelInfo{{
+			Agent:            core.AgentCodex,
+			Provider:         cfg.provider,
+			ID:               cfg.model,
+			Selector:         cfg.model,
+			DisplayName:      cfg.model,
+			DefaultReasoning: cfg.reasoning,
+			IsDefault:        true,
+		}}, models...)
+	}
+
+	if len(models) == 0 {
+		return nil, usedRPC, catalogErr
+	}
+	return models, usedRPC, nil
+}
+
+func queryAppServerModels(ctx context.Context, cfg codexConfig) ([]core.ModelInfo, error) {
+	bin, _, err := ResolveBinary()
+	if err != nil {
+		return nil, err
+	}
+	rpcCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+
+	cmd := exec.CommandContext(rpcCtx, bin, "app-server")
+	proclimit.ConfigureCmd(cmd)
+	if env := envpath.EnvWithPrependDir(bin); env != nil {
+		cmd.Env = env
+	}
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return nil, err
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		_ = stdin.Close()
+		return nil, err
+	}
+	if err := cmd.Start(); err != nil {
+		_ = stdin.Close()
+		return nil, err
+	}
+	defer func() {
+		_ = stdin.Close()
+		cancel()
+		_ = cmd.Wait()
+	}()
+
+	requests := []string{
+		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"codex_vscode","title":"Antigravity Agent Bridge","version":"0.3.2"}}}`,
+		`{"jsonrpc":"2.0","method":"initialized"}`,
+		`{"jsonrpc":"2.0","id":2,"method":"model/list","params":{}}`,
+	}
+	if _, err := io.WriteString(stdin, strings.Join(requests, "\n")+"\n"); err != nil {
+		return nil, err
+	}
+
+	scanner := bufio.NewScanner(stdout)
+	scanner.Buffer(make([]byte, 0, 64*1024), 8*1024*1024)
+	for scanner.Scan() {
+		line := bytes.TrimSpace(scanner.Bytes())
+		if len(line) == 0 {
+			continue
+		}
+		var msg appRPCMsg
+		if json.Unmarshal(line, &msg) != nil {
+			continue
+		}
+		if len(msg.ID) > 0 && msg.Method != "" {
+			_, _ = fmt.Fprintf(stdin, `{"jsonrpc":"2.0","id":%s,"error":{"code":-32601,"message":"declined"}}`+"\n", string(msg.ID))
+			continue
+		}
+		if strings.TrimSpace(string(msg.ID)) == "2" {
+			if msg.Error != nil {
+				return nil, fmt.Errorf("model/list: %s (code %d)", msg.Error.Message, msg.Error.Code)
+			}
+			return parseAppServerModelList(msg.Result, cfg)
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return nil, err
+	}
+	return nil, errors.New("model/list: unexpected EOF")
+}
+
+func parseAppServerModelList(raw json.RawMessage, cfg codexConfig) ([]core.ModelInfo, error) {
+	type rpcModel struct {
+		ID                        string `json:"id"`
+		Model                     string `json:"model"`
+		Slug                      string `json:"slug"`
+		DisplayName               string `json:"displayName"`
+		ContextWindow             int    `json:"contextWindow"`
+		Hidden                    bool   `json:"hidden"`
+		IsDefault                 bool   `json:"isDefault"`
+		DefaultReasoningEffort    string `json:"defaultReasoningEffort"`
+		SupportedReasoningEfforts []struct {
+			ReasoningEffort string `json:"reasoningEffort"`
+			Effort          string `json:"effort"`
+		} `json:"supportedReasoningEfforts"`
+	}
+	var res struct {
+		Data   []rpcModel `json:"data"`
+		Models []rpcModel `json:"models"`
+	}
+	if err := json.Unmarshal(raw, &res); err != nil {
+		return nil, err
+	}
+	entries := res.Data
+	if len(entries) == 0 {
+		entries = res.Models
+	}
+
+	seen := make(map[string]bool, len(entries))
+	out := make([]core.ModelInfo, 0, len(entries))
+	for _, entry := range entries {
+		slug := firstNonEmpty(entry.Model, entry.ID, entry.Slug)
+		if slug == "" || seen[slug] {
+			continue
+		}
+		if entry.Hidden && slug != cfg.model {
+			continue
+		}
+		seen[slug] = true
+		isDef := entry.IsDefault
+		if cfg.model != "" {
+			isDef = slug == cfg.model
+		}
+		defReasoning := entry.DefaultReasoningEffort
+		if isDef && cfg.reasoning != "" {
+			defReasoning = cfg.reasoning
+		}
+		levels := make([]string, 0, len(entry.SupportedReasoningEfforts))
+		for _, lv := range entry.SupportedReasoningEfforts {
+			if eff := firstNonEmpty(lv.ReasoningEffort, lv.Effort); eff != "" {
+				levels = append(levels, eff)
+			}
+		}
+		out = append(out, core.ModelInfo{
+			Agent:            core.AgentCodex,
+			Provider:         cfg.provider,
+			ID:               slug,
+			Selector:         slug,
+			DisplayName:      firstNonEmpty(entry.DisplayName, slug),
+			ContextWindow:    entry.ContextWindow,
+			ReasoningLevels:  levels,
+			DefaultReasoning: defReasoning,
+			IsDefault:        isDef,
+		})
+	}
+	return out, nil
 }
 
 func (a *Adapter) ListModels(ctx context.Context, refresh bool) ([]core.ModelInfo, error) {
@@ -207,15 +401,31 @@ func (a *Adapter) ListModels(ctx context.Context, refresh bool) ([]core.ModelInf
 		return nil, err
 	}
 	home := CodexHome()
+	var cfgMod time.Time
+	var cfgSize int64
+	if info, err := os.Stat(filepath.Join(home, "config.toml")); err == nil {
+		cfgMod, cfgSize = info.ModTime(), info.Size()
+	}
+
 	cache := &a.models
 	cache.mu.Lock()
 	defer cache.mu.Unlock()
-	if refresh || cache.home != home || time.Now().After(cache.expires) {
-		models, err := loadModels(home)
+	cfgChanged := !cfgMod.Equal(cache.cfgModTime) || cfgSize != cache.cfgSize
+	if refresh || cache.home != home || cfgChanged || time.Now().After(cache.expires) {
+		models, usedRPC, err := loadModels(ctx, home)
 		if err != nil {
+			if usedRPC {
+				cache.home, cache.cfgModTime, cache.cfgSize = home, cfgMod, cfgSize
+				cache.expires = time.Now().Add(modelCacheTTL)
+			}
 			return nil, err
 		}
-		cache.home, cache.models, cache.expires = home, models, time.Now().Add(modelCacheTTL)
+		ttl := modelCacheTTL
+		if usedRPC && len(models) > 0 {
+			ttl = rpcModelCacheTTL
+		}
+		cache.home, cache.cfgModTime, cache.cfgSize = home, cfgMod, cfgSize
+		cache.models, cache.expires = models, time.Now().Add(ttl)
 	}
 	models := slices.Clone(cache.models)
 	for i := range models {

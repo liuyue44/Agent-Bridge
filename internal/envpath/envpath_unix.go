@@ -44,6 +44,59 @@ func Ensure() {
 	})
 }
 
+// EnvWithPrependDir returns a subprocess environment with filepath.Dir(binPath)
+// placed first in PATH so shebangs like `#!/usr/bin/env node` resolve the runtime
+// paired with that specific CLI installation (e.g. multi-version NVM setups).
+// Returns nil when no change is needed so callers can leave cmd.Env unset.
+func EnvWithPrependDir(binPath string) []string {
+	dir := filepath.Dir(strings.TrimSpace(binPath))
+	if dir == "" || dir == "." || !filepath.IsAbs(dir) {
+		return nil
+	}
+	return envWithPrependDir(os.Environ(), dir)
+}
+
+func envWithPrependDir(baseEnv []string, dir string) []string {
+	cleanDir := filepath.Clean(dir)
+	pathIdx := -1
+	var curPath string
+	for i, kv := range baseEnv {
+		if strings.HasPrefix(kv, "PATH=") {
+			pathIdx = i
+			curPath = kv[len("PATH="):]
+			break
+		}
+	}
+	if parts := filepath.SplitList(curPath); len(parts) > 0 && filepath.Clean(parts[0]) == cleanDir {
+		return nil
+	}
+
+	seen := map[string]struct{}{cleanDir: {}}
+	outParts := []string{cleanDir}
+	for _, p := range filepath.SplitList(curPath) {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			continue
+		}
+		cp := filepath.Clean(p)
+		if _, ok := seen[cp]; ok {
+			continue
+		}
+		seen[cp] = struct{}{}
+		outParts = append(outParts, cp)
+	}
+	nextPath := "PATH=" + strings.Join(outParts, string(os.PathListSeparator))
+
+	env := make([]string, len(baseEnv), len(baseEnv)+1)
+	copy(env, baseEnv)
+	if pathIdx >= 0 {
+		env[pathIdx] = nextPath
+	} else {
+		env = append(env, nextPath)
+	}
+	return env
+}
+
 func probeLoginShellPath() []string {
 	shell := strings.TrimSpace(os.Getenv("SHELL"))
 	if shell == "" {

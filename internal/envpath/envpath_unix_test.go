@@ -58,3 +58,18 @@ func TestMergePathEntriesPreservesOrderAndDeduplicates(t *testing.T) {
 		t.Fatalf("mergePathEntries (CLI) = %q, want %q", cliMerged, wantCLI)
 	}
 }
+
+func TestEnvWithPrependDir(t *testing.T) {
+	base := []string{"HOME=/Users/test", "PATH=/Users/test/.nvm/v20/bin:/usr/bin:/Users/test/.nvm/v22/bin"}
+	got := envWithPrependDir(base, "/Users/test/.nvm/v22/bin")
+	if got == nil {
+		t.Fatal("expected updated env when dir is not first")
+	}
+	wantPath := "PATH=/Users/test/.nvm/v22/bin:/Users/test/.nvm/v20/bin:/usr/bin"
+	if got[1] != wantPath {
+		t.Fatalf("PATH = %q, want %q", got[1], wantPath)
+	}
+	if unchanged := envWithPrependDir(got, "/Users/test/.nvm/v22/bin"); unchanged != nil {
+		t.Fatalf("expected nil when dir is already first, got %v", unchanged)
+	}
+}

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/antigravity/agent-bridge/internal/core"
+	"github.com/antigravity/agent-bridge/internal/envpath"
 	"github.com/antigravity/agent-bridge/internal/proclimit"
 )
 
@@ -60,6 +61,9 @@ type turnOutcome struct {
 func startRPCSession(ctx context.Context, bin string, args []string, cwd, knownSessionID string, memLimitMB int) (*rpcSession, error) {
 	cmd := exec.Command(bin, args...)
 	proclimit.ConfigureCmd(cmd)
+	if env := envpath.EnvWithPrependDir(bin); env != nil {
+		cmd.Env = env
+	}
 	if cwd != "" {
 		cmd.Dir = cwd
 	}

@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/antigravity/agent-bridge/internal/core"
+	"github.com/antigravity/agent-bridge/internal/envpath"
 )
 
 var multiSpaceRe = regexp.MustCompile(`\s{2,}`)
@@ -246,7 +247,11 @@ func resolveBinary(names, extraPaths []string) (string, error) {
 }
 
 func runQuickCmd(ctx context.Context, bin string, args ...string) ([]byte, error) {
-	return exec.CommandContext(ctx, bin, args...).Output()
+	cmd := exec.CommandContext(ctx, bin, args...)
+	if env := envpath.EnvWithPrependDir(bin); env != nil {
+		cmd.Env = env
+	}
+	return cmd.Output()
 }
 
 // cleanDisplayText strips Private Use Area glyphs (e.g. Nerd Font icons) that render as boxes in webviews.

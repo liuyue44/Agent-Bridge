@@ -25,7 +25,7 @@ import (
 	"github.com/antigravity/agent-bridge/internal/updater"
 )
 
-const version = "0.3.1"
+const version = "0.3.2"
 
 func main() {
 	args := os.Args[1:]

@@ -13,6 +13,7 @@ import (
 	"sync"
 
 	"github.com/antigravity/agent-bridge/internal/core"
+	"github.com/antigravity/agent-bridge/internal/envpath"
 	"github.com/antigravity/agent-bridge/internal/proclimit"
 )
 
@@ -52,7 +53,11 @@ func probeHealth(ctx context.Context) (string, string, error) {
 		return "", "", err
 	}
 	if ver == "" {
-		out, runErr := exec.CommandContext(ctx, bin, "--version").Output()
+		cmd := exec.CommandContext(ctx, bin, "--version")
+		if env := envpath.EnvWithPrependDir(bin); env != nil {
+			cmd.Env = env
+		}
+		out, runErr := cmd.Output()
 		if runErr == nil {
 			ver = strings.TrimSpace(string(out))
 		}
@@ -106,6 +111,9 @@ func (a *Adapter) dispatchHotQueue(ctx context.Context, bin string, req core.Dis
 
 	var stderr bytes.Buffer
 	cmd := exec.CommandContext(ctx, bin, args...)
+	if env := envpath.EnvWithPrependDir(bin); env != nil {
+		cmd.Env = env
+	}
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
 		msg := strings.TrimSpace(stderr.String())
@@ -177,6 +185,9 @@ func (a *Adapter) dispatchManagedExec(ctx context.Context, bin string, req core.
 
 	cmd := exec.CommandContext(runCtx, bin, args...)
 	proclimit.ConfigureCmd(cmd)
+	if env := envpath.EnvWithPrependDir(bin); env != nil {
+		cmd.Env = env
+	}
 	if isResume && req.Cwd != "" {
 		cmd.Dir = req.Cwd
 	}
@@ -401,6 +412,9 @@ func (a *Adapter) DeleteSession(ctx context.Context, sessionID string, sessionFi
 	}
 	var out bytes.Buffer
 	cmd := exec.CommandContext(ctx, bin, "delete", "--force", sessionID)
+	if env := envpath.EnvWithPrependDir(bin); env != nil {
+		cmd.Env = env
+	}
 	cmd.Stdout = &out
 	cmd.Stderr = &out
 	if err := cmd.Run(); err != nil {

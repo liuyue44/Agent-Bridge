@@ -15,6 +15,7 @@ import (
 	"strings"
 
 	"github.com/antigravity/agent-bridge/internal/core"
+	"github.com/antigravity/agent-bridge/internal/envpath"
 	"github.com/antigravity/agent-bridge/internal/proclimit"
 )
 
@@ -55,6 +56,9 @@ func (a *Adapter) dispatchManagedAppServer(ctx context.Context, bin string, req 
 
 	cmd := exec.CommandContext(runCtx, bin, "app-server")
 	proclimit.ConfigureCmd(cmd)
+	if env := envpath.EnvWithPrependDir(bin); env != nil {
+		cmd.Env = env
+	}
 	if effectiveCwd != "" {
 		cmd.Dir = effectiveCwd
 	}
@@ -163,7 +167,7 @@ func (a *Adapter) dispatchManagedAppServer(ctx context.Context, bin string, req 
 		"clientInfo": map[string]any{
 			"name":    "codex_vscode",
 			"title":   "Antigravity Agent Bridge",
-			"version": "0.3.1",
+			"version": "0.3.2",
 		},
 	}); err != nil {
 		_ = stdin.Close()
