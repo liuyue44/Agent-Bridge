@@ -250,6 +250,9 @@ func (a *Adapter) dispatchManagedExec(ctx context.Context, bin string, req core.
 		}
 	}
 	waitErr := cmd.Wait()
+	if runCtx.Err() != nil {
+		return sessID, lastMsg, runCtx.Err()
+	}
 	if streamErr != nil {
 		return sessID, lastMsg, streamErr
 	}

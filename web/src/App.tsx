@@ -710,12 +710,13 @@ export function AppView() {
       onboardingPromptedRef.current = true;
     } else if (snap.onboardingSeen === false && !onboardingPromptedRef.current) {
       onboardingPromptedRef.current = true;
+      setDrawerOpen(false);
       setSheet((cur) => (cur === "none" ? "onboarding" : cur));
     }
   }, []);
 
   useEffect(() => {
-    const app = new App({ name: "Antigravity Agent Bridge", version: "0.3.6" }, {});
+    const app = new App({ name: "Antigravity Agent Bridge", version: "0.3.7" }, {});
     appRef.current = app;
     receivedSnapshotRef.current = false;
     let alive = true;
@@ -1391,13 +1392,20 @@ export function AppView() {
   };
 
   useEffect(() => {
-    if (!drawerOpen) return;
+    if (!drawerOpen && sheet === "none") return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setDrawerOpen(false);
+      if (e.key !== "Escape" || e.defaultPrevented) return;
+      if (sheet === "onboarding") {
+        handleDismissOnboarding("none");
+      } else if (sheet !== "none") {
+        setSheet("none");
+      } else if (drawerOpen) {
+        setDrawerOpen(false);
+      }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [drawerOpen]);
+  }, [drawerOpen, sheet, handleDismissOnboarding]);
 
   return (
     <div className="shell">
@@ -1411,7 +1419,13 @@ export function AppView() {
           <button
             type="button"
             className={`btn ghost ${drawerOpen ? "active-toggle" : ""}`}
-            onClick={() => setDrawerOpen((v) => !v)}
+            onClick={() => {
+              if (sheet !== "none") {
+                if (sheet === "onboarding") handleDismissOnboarding("none");
+                else setSheet("none");
+              }
+              setDrawerOpen((v) => !v);
+            }}
             title="展开或收起会话抽屉（先选 Agent，再选对话）"
           >
             <IconLayoutSidebar size={15} stroke={1.75} />
@@ -1420,7 +1434,10 @@ export function AppView() {
           <button
             type="button"
             className="btn primary"
-            onClick={() => setSheet("new")}
+            onClick={() => {
+              setDrawerOpen(false);
+              setSheet("new");
+            }}
             title="新建或附着会话"
           >
             <IconPlus size={14} stroke={2} />
@@ -1440,7 +1457,10 @@ export function AppView() {
             type="button"
             className="icon-btn"
             style={{ position: "relative" }}
-            onClick={() => setSheet("settings")}
+            onClick={() => {
+              setDrawerOpen(false);
+              setSheet("settings");
+            }}
             aria-label="设置"
             title={
               updateInfo?.hasUpdate && updateInfo.latestVersion
@@ -1536,79 +1556,77 @@ export function AppView() {
 
       {/* Main Content */}
       <div className="body">
-        {/* Session Drawer Backdrop */}
+        {/* Session Drawer (mounted on demand when opened) */}
         {drawerOpen && (
-          <div
-            className="drawer-backdrop"
-            aria-hidden="true"
-            onClick={() => setDrawerOpen(false)}
-          />
-        )}
+          <>
+            <div
+              className="drawer-backdrop"
+              aria-hidden="true"
+              onClick={() => setDrawerOpen(false)}
+            />
+            <aside className="sidebar drawer-open">
+              <div className="sidebar-top">
+                <div className="sidebar-header-row">
+                  <strong style={{ fontSize: 13 }}>选择 Agent 与对话</strong>
+                  <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                    {codexExecCount > 0 && (filterAgent === "all" || filterAgent === "codex") && (
+                      <label className="exec-toggle" title="显示无头 codex exec 批处理历史记录">
+                        <input
+                          type="checkbox"
+                          checked={showCodexExec}
+                          onChange={(e) => setShowCodexExec(e.target.checked)}
+                        />
+                        <span>含 exec ({codexExecCount})</span>
+                      </label>
+                    )}
+                    <button
+                      type="button"
+                      className="icon-btn"
+                      aria-label="关闭会话抽屉"
+                      onClick={() => setDrawerOpen(false)}
+                    >
+                      <IconX size={15} stroke={1.75} />
+                    </button>
+                  </div>
+                </div>
 
-        {/* Session Drawer / Sidebar: Select Agent First, Then Compact Session Rows */}
-        <aside className={`sidebar ${drawerOpen ? "drawer-open" : ""}`}>
-          <div className="sidebar-top">
-            <div className="sidebar-header-row">
-              <strong style={{ fontSize: 13 }}>选择 Agent 与对话</strong>
-              <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                {codexExecCount > 0 && (filterAgent === "all" || filterAgent === "codex") && (
-                  <label className="exec-toggle" title="显示无头 codex exec 批处理历史记录">
-                    <input
-                      type="checkbox"
-                      checked={showCodexExec}
-                      onChange={(e) => setShowCodexExec(e.target.checked)}
-                    />
-                    <span>含 exec ({codexExecCount})</span>
-                  </label>
+                <div className="sidebar-agent-tabs">
+                  {(["all", "codex", "omp", "pi"] as const).map((k) => (
+                    <button
+                      type="button"
+                      key={k}
+                      className={`s-tab ${filterAgent === k ? "active" : ""}`}
+                      onClick={() => setFilterAgent(k)}
+                    >
+                      <span>{k === "all" ? "全部" : k.toUpperCase()}</span>
+                      <span className="mono-metric">{agentCounts[k]}</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="session-list">
+                {activeOrHotSessions.length > 0 && (
+                  <>
+                    <div className="sess-group-title">活跃 / 热附着 ({activeOrHotSessions.length})</div>
+                    {activeOrHotSessions.map(renderCompactRow)}
+                  </>
                 )}
-                {drawerOpen && (
-                  <button
-                    type="button"
-                    className="icon-btn"
-                    aria-label="关闭会话抽屉"
-                    onClick={() => setDrawerOpen(false)}
-                  >
-                    <IconX size={15} stroke={1.75} />
-                  </button>
+
+                {historySessions.length > 0 && (
+                  <>
+                    <div className="sess-group-title">历史对话 ({historySessions.length})</div>
+                    {historySessions.map(renderCompactRow)}
+                  </>
+                )}
+
+                {filteredSessions.length === 0 && (
+                  <div className="empty-state">暂无匹配对话，点击右上角「新任务」发起协作。</div>
                 )}
               </div>
-            </div>
-
-            <div className="sidebar-agent-tabs">
-              {(["all", "codex", "omp", "pi"] as const).map((k) => (
-                <button
-                  type="button"
-                  key={k}
-                  className={`s-tab ${filterAgent === k ? "active" : ""}`}
-                  onClick={() => setFilterAgent(k)}
-                >
-                  <span>{k === "all" ? "全部" : k.toUpperCase()}</span>
-                  <span className="mono-metric">{agentCounts[k]}</span>
-                </button>
-              ))}
-            </div>
-          </div>
-
-          <div className="session-list">
-            {activeOrHotSessions.length > 0 && (
-              <>
-                <div className="sess-group-title">活跃 / 热附着 ({activeOrHotSessions.length})</div>
-                {activeOrHotSessions.map(renderCompactRow)}
-              </>
-            )}
-
-            {historySessions.length > 0 && (
-              <>
-                <div className="sess-group-title">历史对话 ({historySessions.length})</div>
-                {historySessions.map(renderCompactRow)}
-              </>
-            )}
-
-            {filteredSessions.length === 0 && (
-              <div className="empty-state">暂无匹配对话，点击右上角「新任务」发起协作。</div>
-            )}
-          </div>
-        </aside>
+            </aside>
+          </>
+        )}
 
         {/* Main Panel: Workers Overview OR Focused Chat */}
         <main className="main">
@@ -2000,7 +2018,7 @@ export function AppView() {
                               : "completed"
                         }`}
                       />
-                      <strong>v{updateInfo?.currentVersion || "0.3.6"}</strong>
+                      <strong>v{updateInfo?.currentVersion || "0.3.7"}</strong>
                       {updateInfo?.restartRequired && updateInfo.appliedVersion ? (
                         <span className="mono-metric" style={{ color: "var(--ok, #34d399)" }}>
                           已安装 v{updateInfo.appliedVersion}（请开关插件重载）

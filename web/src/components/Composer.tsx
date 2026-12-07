@@ -118,6 +118,7 @@ export function Composer({
     };
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
+        e.preventDefault();
         setOpenMenu("none");
         textareaRef.current?.focus();
       }

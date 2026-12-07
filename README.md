@@ -151,7 +151,7 @@ case "$ARCH" in
 esac
 DEST="$HOME/.gemini/config/plugins/antigravity-agent-bridge"
 URL="$(curl -fsSL https://api.github.com/repos/liuyue44/Agent-Bridge/releases/latest | grep -oE "https://[^\"]+-linux-${ARCH}\.zip" | head -n 1)"
-TMP="$(mktemp -t agent-bridge.XXXXXX.zip)"
+TMP="$(mktemp)"
 curl -fsSL "$URL" -o "$TMP"
 mkdir -p "$DEST/bin"
 rm -f "$DEST/bin/agent-bridge"

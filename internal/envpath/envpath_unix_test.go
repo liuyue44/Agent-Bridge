@@ -84,8 +84,8 @@ func TestBuildShellProbeArgs(t *testing.T) {
 		t.Fatalf("expected non-POSIX shell on darwin to fall back to /bin/zsh, got %q", sh2)
 	}
 	sh3, _ := buildShellProbeArgsForOS("/usr/bin/nu", "linux")
-	if sh3 != "/bin/bash" && sh3 != "/bin/sh" {
-		t.Fatalf("expected non-POSIX shell on linux to fall back to /bin/bash or /bin/sh, got %q", sh3)
+	if sh3 != "/bin/bash" && sh3 != "/usr/bin/bash" && sh3 != "/bin/sh" {
+		t.Fatalf("expected non-POSIX shell on linux to fall back to bash or /bin/sh, got %q", sh3)
 	}
 	sh4, _ := buildShellProbeArgsForOS("/bin/zsh", "darwin")
 	if sh4 != "/bin/zsh" {

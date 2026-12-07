@@ -690,8 +690,16 @@ func (s *Store) load() {
 	}
 	if st.Policy != nil {
 		pol := *st.Policy
+		if pol.SoftWarnMB < 0 {
+			pol.SoftWarnMB = 0
+		}
+		if pol.HardLimitMB < 0 {
+			pol.HardLimitMB = 0
+		}
 		if pol.WaitTimeoutSec <= 0 {
 			pol.WaitTimeoutSec = DefaultWaitTimeoutSec
+		} else {
+			pol.WaitTimeoutSec = min(max(pol.WaitTimeoutSec, 30), 86400)
 		}
 		s.policy = pol
 	}

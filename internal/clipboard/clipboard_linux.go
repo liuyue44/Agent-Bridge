@@ -96,15 +96,47 @@ func runClipHelper(bin string, args []string, clean string) error {
 }
 
 func ensureUTF8Env(base []string) []string {
+	var lcAll, lcCtype, lang string
 	for _, kv := range base {
-		if strings.HasPrefix(kv, "LC_ALL=") || strings.HasPrefix(kv, "LC_CTYPE=") || strings.HasPrefix(kv, "LANG=") {
-			val := strings.ToLower(kv[strings.IndexByte(kv, '=')+1:])
-			if strings.Contains(val, "utf-8") || strings.Contains(val, "utf8") {
-				return nil
+		k, v, ok := strings.Cut(kv, "=")
+		if !ok {
+			continue
+		}
+		switch k {
+		case "LC_ALL":
+			if lcAll == "" {
+				lcAll = v
+			}
+		case "LC_CTYPE":
+			if lcCtype == "" {
+				lcCtype = v
+			}
+		case "LANG":
+			if lang == "" {
+				lang = v
 			}
 		}
 	}
-	out := make([]string, len(base), len(base)+1)
-	copy(out, base)
+	effective := lang
+	if lcCtype != "" {
+		effective = lcCtype
+	}
+	if lcAll != "" {
+		effective = lcAll
+	}
+	lower := strings.ToLower(effective)
+	if strings.Contains(lower, "utf-8") || strings.Contains(lower, "utf8") {
+		return nil
+	}
+
+	// Strip conflicting LC_ALL/LC_CTYPE entries so glibc getenv() sees the UTF-8
+	// override first rather than an earlier LC_ALL=C / LC_CTYPE=C entry.
+	out := make([]string, 0, len(base)+2)
+	for _, kv := range base {
+		if strings.HasPrefix(kv, "LC_ALL=") || strings.HasPrefix(kv, "LC_CTYPE=") {
+			continue
+		}
+		out = append(out, kv)
+	}
 	return append(out, "LC_CTYPE=C.UTF-8")
 }

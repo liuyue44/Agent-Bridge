@@ -107,3 +107,31 @@ func TestWriteTextErrorsWithoutDisplay(t *testing.T) {
 		t.Fatalf("expected missing display error, got %v", err)
 	}
 }
+
+func TestEnsureUTF8EnvRespectsPOSIXPrecedence(t *testing.T) {
+	// Already UTF-8 via LANG without overriding LC_ALL/LC_CTYPE -> no rewrite needed.
+	if got := ensureUTF8Env([]string{"PATH=/usr/bin", "LANG=en_US.UTF-8"}); got != nil {
+		t.Fatalf("expected nil for already-UTF-8 env, got %v", got)
+	}
+
+	// LC_ALL=C overrides LANG=en_US.UTF-8 in POSIX; must strip LC_ALL and set LC_CTYPE=C.UTF-8.
+	got := ensureUTF8Env([]string{"LC_ALL=C", "LC_CTYPE=POSIX", "LANG=en_US.UTF-8"})
+	if got == nil {
+		t.Fatal("expected env rewrite when LC_ALL=C overrides LANG=en_US.UTF-8")
+	}
+	hasUTF8 := false
+	for _, kv := range got {
+		if strings.HasPrefix(kv, "LC_ALL=") {
+			t.Fatalf("expected LC_ALL=C to be stripped, got %v", got)
+		}
+		if kv == "LC_CTYPE=POSIX" {
+			t.Fatalf("expected LC_CTYPE=POSIX to be stripped, got %v", got)
+		}
+		if kv == "LC_CTYPE=C.UTF-8" {
+			hasUTF8 = true
+		}
+	}
+	if !hasUTF8 {
+		t.Fatalf("expected LC_CTYPE=C.UTF-8 in %v", got)
+	}
+}

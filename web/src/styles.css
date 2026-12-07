@@ -2037,7 +2037,7 @@ textarea:focus-visible {
   border: 1px solid var(--bd-1);
   border-radius: 11px;
   padding: 5px;
-  z-index: 40;
+  z-index: 15;
   box-shadow: 0 14px 32px rgba(0, 0, 0, 0.48), inset 0 1px 0 var(--surface-highlight);
   animation: popoverUp 0.14s var(--ease);
 }

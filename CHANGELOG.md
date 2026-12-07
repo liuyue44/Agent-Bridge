@@ -2,6 +2,16 @@
 
 本文件记录 **Antigravity Agent Bridge** 各版本的主要功能更新与问题修复。
 
+## v0.3.7 (2026-12-07)
+
+### 问题修复
+- **修复 Linux 剪贴板 UTF-8 Locale 覆盖失效**：严格按 POSIX 优先级（`LC_ALL > LC_CTYPE > LANG`）判定生效 Locale；当存在 `LC_ALL=C` / `LC_CTYPE=POSIX` 等冲突项时先剔除旧条目再写入 `LC_CTYPE=C.UTF-8`，避免 Linux glibc `getenv()` 命中旧项导致中文乱码。
+- **修复看板弹层 Z-Index 错位与抽屉/弹窗叠加冲突**：调整底部输入栏菜单层级（`z-index: 15`）低于会话抽屉（`20`）与模态弹窗（`30`），防止穿透遮挡；会话抽屉与「新任务 / 设置 / 首次引导」弹窗改为互斥切换；统一 `Esc` 按最顶层优先关闭（输入下拉 → 弹窗 → 抽屉）；收起态不挂载抽屉列表 DOM。
+- **修复 Codex `worktree` 模式中止状态保真**：`dispatchManagedExec` 优先返回 `runCtx.Err()`，与 `app-server` 通道一致保留 `context.Canceled` 语义。
+- **加固跨发行版与配置加载边界**：Linux 登录 Shell 探测补充 `/usr/bin/bash` 回退，`Store.load()` 加载 `policy` 时同步校验边界（`WaitTimeoutSec` 收敛至 `30..86400`），修正 `README.md` 中 Linux `mktemp` 通用写法。
+
+---
+
 ## v0.3.6 (2026-12-07)
 
 ### 新增功能

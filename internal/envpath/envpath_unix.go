@@ -132,8 +132,10 @@ func defaultPOSIXShell(goos string) string {
 	if goos == "darwin" {
 		return "/bin/zsh"
 	}
-	if _, err := os.Stat("/bin/bash"); err == nil {
-		return "/bin/bash"
+	for _, sh := range []string{"/bin/bash", "/usr/bin/bash"} {
+		if _, err := os.Stat(sh); err == nil {
+			return sh
+		}
 	}
 	return "/bin/sh"
 }
