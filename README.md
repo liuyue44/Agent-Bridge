@@ -223,11 +223,22 @@ pwsh -NoProfile -File .\scripts\build-install.ps1 -SkipInstall
 - **改 OMP / Pi 默认模型**：使用各自 CLI 的本机默认配置即可。
 - **单次临时切换**：直接在对话里指定（如“用 Codex 的 xxx 模型、medium 思考”），或在右侧看板底部输入栏的**模型 / 推理强度**下拉框中选择。
 
-### 3. 派发后 `agent-bridge wait ...` 等待机制（为什么停住？怎么免审批 / 改等待方式？）
+### 3. 派发后 `agent-bridge wait ...` 等待机制（为什么停住？怎么改等待时间 / 免审批 / 放养？）
 
 派发任务后，主控会在后台执行一条 `agent-bridge wait <task_id>` 命令并立即挂起，这是插件的**零轮询唤醒机制**，不是卡死：
 
 - **为什么这样设计**：`wait` 只通过本机 Named Pipe（Windows）或 Unix Domain Socket（macOS）阻塞等待任务完成，不联网、不改文件、几乎不占 CPU，且能让 Antigravity 主控在等待期间 **0 Token 消耗**；任务完成后自动退出并把精简结果交回主控继续后续步骤。
+- **怎么修改等待超时时间**（默认 `1800` 秒 = 30 分钟；注意 `wait --timeout` 与 `run_command` 的 `NotificationTimeoutSeconds` 需同步调整）：
+  - **单次临时改**：派发任务时直接说明，例如“派给 Codex 重构，等待超时设成 3600 秒（或 300 秒）”；
+  - **长期改默认值（推荐，更新插件不丢失）**：在个人全局规则 `~/.gemini/GEMINI.md` 中加上：
+    ```markdown
+    调用 `agent-bridge wait` 等待任务时，统一传入 `--timeout 3600`（按需修改秒数），并将后台 `run_command` 的 `NotificationTimeoutSeconds` 同步设为 `3600`。
+    ```
+  - **命令行手动等待**：直接传 `--timeout <秒>`，例如：
+    ```bash
+    agent-bridge wait --timeout 600 --mode all <task_id_1> <task_id_2>
+    ```
+  - **截断保护**：默认 `--max-result-chars 12000`（且不重复回显 prompt），如需放宽可加 `--max-result-chars 0` 禁用截断，或让主控按需调用 `agent_get_task` 取全文。
 - **不想每次都点审批放行怎么改**：
   - 首次弹窗询问是否运行 `agent-bridge wait ...` 时，在 Antigravity 权限提示中选择允许 / 记住；
   - 或在 Antigravity **Settings -> Agent -> Terminal**（终端命令自动执行 / 白名单）中，将本机二进制路径加入白名单：
@@ -236,7 +247,6 @@ pwsh -NoProfile -File .\scripts\build-install.ps1 -SkipInstall
 - **想改成“后台放养不阻塞主控”怎么改**：
   - 单次：派发时直接说“派给 Codex 后台放养，不用等”；
   - 长期：在你的全局规则 `~/.gemini/GEMINI.md` 中加上“调用 `agent_dispatch` 后不要执行 `waitCommand`，由我在右侧 Agent Bridge 看板查看进度并手动点击「回传」”。
-- **超时与截断调整**：默认 `--timeout 1800`（30 分钟）、`--max-result-chars 12000`（不重复回显 prompt）；结果被截断时主控会按需调用 `agent_get_task` 取全文。
 
 ### 4. 安全边界与常用自定义项
 
