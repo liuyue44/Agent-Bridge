@@ -242,6 +242,7 @@ func RegisterBridgeTools(s *Server, hub *core.Hub, upd *updater.Manager) {
 			"policy":          hub.Store.Policy(),
 			"extensions":      extmgr.ListStatuses(),
 			"exePath":         exePath,
+			"onboardingSeen":  hub.Store.OnboardingSeen(),
 		}
 		if upd != nil {
 			snap["update"] = upd.Cached()
@@ -630,6 +631,10 @@ func RegisterBridgeTools(s *Server, hub *core.Hub, upd *updater.Manager) {
 			}
 			if err := json.Unmarshal(raw, &in); err != nil {
 				return nil, err
+			}
+			if in.Action == "dismiss_onboarding" {
+				hub.Store.MarkOnboardingSeen()
+				return TextResult("ok", map[string]any{"ok": true, "onboardingSeen": true}), nil
 			}
 			if in.Action == "copy" {
 				if err := clipboard.WriteText(in.Message); err != nil {

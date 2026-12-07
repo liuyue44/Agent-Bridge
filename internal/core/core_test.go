@@ -275,3 +275,24 @@ func TestPluginOwnedDeletionGuard(t *testing.T) {
 	}
 	_ = store.Close()
 }
+
+func TestOnboardingSeenPersistence(t *testing.T) {
+	dir := t.TempDir()
+	store := NewStore(dir)
+	if store.OnboardingSeen() {
+		t.Fatal("new store should not have onboardingSeen=true")
+	}
+	store.MarkOnboardingSeen()
+	if !store.OnboardingSeen() {
+		t.Fatal("expected onboardingSeen=true after MarkOnboardingSeen")
+	}
+	if err := store.Close(); err != nil {
+		t.Fatalf("close store: %v", err)
+	}
+
+	reloaded := NewStore(dir)
+	defer reloaded.Close()
+	if !reloaded.OnboardingSeen() {
+		t.Fatal("expected onboardingSeen=true to persist across restarts")
+	}
+}

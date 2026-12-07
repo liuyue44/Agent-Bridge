@@ -15,35 +15,38 @@ import (
 )
 
 const (
-	defaultRingLimit     = 4000
-	perSessionEventLimit = 400
-	eventTextLimit       = 16 << 10
-	historyLimit         = 200
-	saveDelay            = 300 * time.Millisecond
+	defaultRingLimit         = 4000
+	perSessionEventLimit     = 400
+	eventTextLimit           = 16 << 10
+	historyLimit             = 200
+	saveDelay                = 300 * time.Millisecond
+	currentOnboardingVersion = 1
 )
 
 type persistedState struct {
-	Aliases map[SessionKey]string `json:"aliases"`
-	Owned   []SessionKey          `json:"owned,omitempty"`
-	Tasks   []*TaskRecord         `json:"tasks"`
-	Policy  *ResourcePolicy       `json:"policy,omitempty"`
+	Aliases           map[SessionKey]string `json:"aliases"`
+	Owned             []SessionKey          `json:"owned,omitempty"`
+	Tasks             []*TaskRecord         `json:"tasks"`
+	Policy            *ResourcePolicy       `json:"policy,omitempty"`
+	OnboardingVersion int                   `json:"onboardingVersion,omitempty"`
 }
 
 // Store maintains in-memory session/task state, a ring buffer of events,
 // long-poll waiters (channel-driven, zero polling), and lightweight JSON persistence.
 type Store struct {
-	mu           sync.RWMutex
-	dataDir      string
-	sessions     map[SessionKey]*SessionInfo
-	aliases      map[SessionKey]string
-	owned        map[SessionKey]bool
-	tasks        map[string]*TaskRecord
-	events       []Event
-	sessEvents   map[SessionKey][]Event
-	policy       ResourcePolicy
-	nextSeq      int64
-	stateVersion uint64
-	notifyCh     chan struct{} // closed and replaced on every state/event change
+	mu                sync.RWMutex
+	dataDir           string
+	sessions          map[SessionKey]*SessionInfo
+	aliases           map[SessionKey]string
+	owned             map[SessionKey]bool
+	tasks             map[string]*TaskRecord
+	events            []Event
+	sessEvents        map[SessionKey][]Event
+	policy            ResourcePolicy
+	onboardingVersion int
+	nextSeq           int64
+	stateVersion      uint64
+	notifyCh          chan struct{} // closed and replaced on every state/event change
 
 	saveWake  chan struct{}
 	saveStop  chan struct{}
@@ -133,6 +136,23 @@ func (s *Store) SetPolicy(p ResourcePolicy) ResourcePolicy {
 	s.stateChangedLocked()
 	s.scheduleSaveLocked()
 	return p
+}
+
+func (s *Store) OnboardingSeen() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.onboardingVersion >= currentOnboardingVersion
+}
+
+func (s *Store) MarkOnboardingSeen() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.onboardingVersion >= currentOnboardingVersion {
+		return
+	}
+	s.onboardingVersion = currentOnboardingVersion
+	s.stateChangedLocked()
+	s.scheduleSaveLocked()
 }
 
 // WaitEvents blocks until events with Seq > cursor exist or ctx/timeout expires.
@@ -662,6 +682,7 @@ func (s *Store) load() {
 	if st.Policy != nil {
 		s.policy = *st.Policy
 	}
+	s.onboardingVersion = st.OnboardingVersion
 	for _, t := range st.Tasks {
 		if t.Status == TaskRunning || t.Status == TaskQueued {
 			t.Status = TaskAborted
@@ -730,10 +751,11 @@ func (s *Store) save() error {
 	}
 	sort.Slice(owned, func(i, j int) bool { return owned[i] < owned[j] })
 	st := persistedState{
-		Aliases: maps.Clone(s.aliases),
-		Owned:   owned,
-		Tasks:   make([]*TaskRecord, 0, len(s.tasks)),
-		Policy:  &pol,
+		Aliases:           maps.Clone(s.aliases),
+		Owned:             owned,
+		Tasks:             make([]*TaskRecord, 0, len(s.tasks)),
+		Policy:            &pol,
+		OnboardingVersion: s.onboardingVersion,
 	}
 	for _, t := range s.tasks {
 		st.Tasks = append(st.Tasks, t)

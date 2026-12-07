@@ -149,4 +149,6 @@ export interface SnapshotPayload {
   health?: AgentHealth[];
   extensions?: ExtStatus[];
   update?: UpdateStatus;
+  exePath?: string;
+  onboardingSeen?: boolean;
 }

@@ -164,3 +164,41 @@ func TestModelToolsReturnCompactPayloads(t *testing.T) {
 		t.Fatalf("expected truncated preview in task list: %s", listText)
 	}
 }
+
+func TestAppOnboardingDismissFlow(t *testing.T) {
+	store := core.NewStore(t.TempDir())
+	defer store.Close()
+	hub := core.NewHub(core.NewRegistry(), store)
+	srv := NewServer("test-bridge", "0.3.1", func() string { return "<html>ok</html>" })
+	RegisterBridgeTools(srv, hub, nil)
+
+	call := func(line string) map[string]any {
+		t.Helper()
+		var out bytes.Buffer
+		if err := srv.Serve(context.Background(), strings.NewReader(line+"\n"), &out); err != nil {
+			t.Fatalf("serve error: %v", err)
+		}
+		var r struct {
+			Result struct {
+				StructuredContent map[string]any `json:"structuredContent"`
+			} `json:"result"`
+		}
+		if err := json.Unmarshal(bytes.TrimSpace(out.Bytes()), &r); err != nil {
+			t.Fatalf("unmarshal %q: %v", out.String(), err)
+		}
+		return r.Result.StructuredContent
+	}
+
+	r1 := call(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"app_snapshot","arguments":{"include_models":false}}}`)
+	if r1["onboardingSeen"] != false {
+		t.Fatalf("expected initial onboardingSeen=false, got %#v", r1["onboardingSeen"])
+	}
+	r2 := call(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"app_control","arguments":{"action":"dismiss_onboarding"}}}`)
+	if r2["onboardingSeen"] != true {
+		t.Fatalf("expected onboardingSeen=true after dismiss, got %#v", r2)
+	}
+	r3 := call(`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"app_snapshot","arguments":{"include_models":false}}}`)
+	if r3["onboardingSeen"] != true {
+		t.Fatalf("expected persisted onboardingSeen=true in next snapshot, got %#v", r3)
+	}
+}

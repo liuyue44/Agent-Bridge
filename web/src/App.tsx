@@ -63,6 +63,9 @@ const IS_MAC =
   typeof navigator !== "undefined" &&
   /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent);
 
+const MANUAL_DISPATCH_RULE =
+  "除非我明确点名要求使用 Codex、OMP 或 Pi，否则所有编码、排查与修改任务都由你直接完成，不要主动调用 `agent_dispatch`。";
+
 const DEFAULT_EFFORTS: Record<AgentKind, string[]> = {
   codex: ["low", "medium", "high", "xhigh", "max", "ultra"],
   omp: ["off", "minimal", "low", "medium", "high", "xhigh", "max", "auto"],
@@ -566,6 +569,7 @@ export function AppView() {
   const [health, setHealth] = useState<AgentHealth[]>([]);
   const [extensions, setExtensions] = useState<ExtStatus[]>([]);
   const [updateInfo, setUpdateInfo] = useState<UpdateStatus | null>(null);
+  const [exePath, setExePath] = useState("");
   const [updatingPlugin, setUpdatingPlugin] = useState(false);
   const [eventsBySession, setEventsBySession] = useState<Record<string, StreamEvent[]>>({});
   const [historyBySession, setHistoryBySession] = useState<Record<string, HistoryMessage[]>>({});
@@ -576,7 +580,7 @@ export function AppView() {
   const [showCodexExec, setShowCodexExec] = useState(false);
   const [selectedKey, setSelectedKey] = useState<string>("");
   const [drawerOpen, setDrawerOpen] = useState(false);
-  const [sheet, setSheet] = useState<"none" | "new" | "settings">("none");
+  const [sheet, setSheet] = useState<"none" | "new" | "settings" | "onboarding">("none");
   const [copiedId, setCopiedId] = useState("");
   const [confirmDeleteActive, setConfirmDeleteActive] = useState(false);
 
@@ -605,6 +609,7 @@ export function AppView() {
   const stateVerRef = useRef<number>(0);
   const receivedSnapshotRef = useRef(false);
   const hasModelsRef = useRef(false);
+  const onboardingPromptedRef = useRef(false);
 
   const flash = useCallback((msg: string) => {
     setToast(msg);
@@ -693,10 +698,17 @@ export function AppView() {
     if (Array.isArray(snap.health)) setHealth(snap.health);
     if (Array.isArray(snap.extensions)) setExtensions(snap.extensions);
     if (snap.update) setUpdateInfo(snap.update);
+    if (typeof snap.exePath === "string" && snap.exePath) setExePath(snap.exePath);
+    if (snap.onboardingSeen === true) {
+      onboardingPromptedRef.current = true;
+    } else if (snap.onboardingSeen === false && !onboardingPromptedRef.current) {
+      onboardingPromptedRef.current = true;
+      setSheet((cur) => (cur === "none" ? "onboarding" : cur));
+    }
   }, []);
 
   useEffect(() => {
-    const app = new App({ name: "Antigravity Agent Bridge", version: "0.3.0" }, {});
+    const app = new App({ name: "Antigravity Agent Bridge", version: "0.3.1" }, {});
     appRef.current = app;
     receivedSnapshotRef.current = false;
     let alive = true;
@@ -954,6 +966,19 @@ export function AppView() {
   }, [activeSession?.agent, modelsByAgent, modelSearch]);
 
   const newAgentModels = useMemo(() => modelsByAgent[newAgent] || [], [modelsByAgent, newAgent]);
+  const codexDefaultModel = useMemo(
+    () => (modelsByAgent.codex || []).find((m) => m.isDefault) || null,
+    [modelsByAgent]
+  );
+
+  const handleDismissOnboarding = useCallback(
+    (nextSheet: "none" | "settings" = "none") => {
+      onboardingPromptedRef.current = true;
+      setSheet(nextSheet);
+      void callTool("app_control", { action: "dismiss_onboarding" }).catch(() => {});
+    },
+    [callTool]
+  );
 
   const effortsFor = useCallback(
     (agent: AgentKind, modelSelector: string) => {
@@ -1951,7 +1976,7 @@ export function AppView() {
                               : "completed"
                         }`}
                       />
-                      <strong>v{updateInfo?.currentVersion || "0.3.0"}</strong>
+                      <strong>v{updateInfo?.currentVersion || "0.3.1"}</strong>
                       {updateInfo?.restartRequired && updateInfo.appliedVersion ? (
                         <span className="mono-metric" style={{ color: "var(--ok, #34d399)" }}>
                           已安装 v{updateInfo.appliedVersion}（请开关插件重载）
@@ -2098,14 +2123,140 @@ export function AppView() {
                   </div>
                 ))}
 
-                <div className="field">
-                  <label>快速过滤当前会话模型列表</label>
-                  <input
-                    className="input"
-                    placeholder="按 provider 或模型名筛选…"
-                    value={modelSearch}
-                    onChange={(e) => setModelSearch(e.target.value)}
-                  />
+                  <div className="field">
+                    <label>快速过滤当前会话模型列表</label>
+                    <input
+                      className="input"
+                      placeholder="按 provider 或模型名筛选…"
+                      value={modelSearch}
+                      onChange={(e) => setModelSearch(e.target.value)}
+                    />
+                  </div>
+
+                  <div className="composer-foot" style={{ justifyContent: "space-between", paddingTop: 4 }}>
+                    <button
+                      type="button"
+                      className="btn ghost"
+                      onClick={() => setSheet("onboarding")}
+                    >
+                      查看首次使用与默认配置说明
+                    </button>
+                    <button type="button" className="btn" onClick={() => setSheet("none")}>
+                      关闭
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
+
+          {/* First-Run Onboarding & Default Behavior Sheet */}
+          {sheet === "onboarding" && (
+            <div className="sheet" onClick={() => handleDismissOnboarding("none")}>
+              <div className="sheet-card onboarding-card" onClick={(e) => e.stopPropagation()}>
+                <div className="sheet-title">
+                  <span>欢迎使用 Antigravity Agent Bridge</span>
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    aria-label="关闭"
+                    onClick={() => handleDismissOnboarding("none")}
+                  >
+                    <IconX size={16} stroke={1.75} />
+                  </button>
+                </div>
+
+                <div className="guide-intro">
+                  以下为插件开箱默认行为（仅首次弹出，日后可在右上角「设置」中随时查看）：
+                </div>
+
+                <div className="guide-list">
+                  <div className="guide-item">
+                    <div className="guide-item-head">
+                      <strong>1. 内置自动分流规则（常驻生效）</strong>
+                      <button
+                        type="button"
+                        className="mini-action"
+                        onClick={async () => {
+                          const ok = await copyText(MANUAL_DISPATCH_RULE);
+                          flash(ok ? "已复制覆盖规则，可粘贴到 ~/.gemini/GEMINI.md" : "复制失败");
+                        }}
+                      >
+                        <IconCopy size={12} stroke={1.75} />
+                        <span>复制关闭规则</span>
+                      </button>
+                    </div>
+                    <div className="guide-item-body">
+                      启用插件后，1–2 步简单读改由主控完成；多文件编码、迭代调试、深度审计与原生生图会<strong>自动派发</strong>给本机 Codex / OMP / Pi。若只想在明确点名时再派发，点右上角复制规则贴入个人 <code>~/.gemini/GEMINI.md</code>（更新不丢失）。
+                    </div>
+                  </div>
+
+                  <div className="guide-item">
+                    <div className="guide-item-head">
+                      <strong>2. 默认模型沿用本机配置</strong>
+                      {codexDefaultModel && (
+                        <span className="proc-pill">
+                          Codex 默认: {codexDefaultModel.displayName || codexDefaultModel.id}
+                          {codexDefaultModel.defaultReasoning ? ` · ${codexDefaultModel.defaultReasoning}` : ""}
+                        </span>
+                      )}
+                    </div>
+                    <div className="guide-item-body">
+                      插件不写死默认模型，未指定时原样沿用本机 <code>~/.codex/config.toml</code>（以及 OMP / Pi 默认配置）。需要临时切换可在对话中说明，或在底部输入栏下拉选择。
+                    </div>
+                  </div>
+
+                  <div className="guide-item">
+                    <div className="guide-item-head">
+                      <strong>3. <code>agent-bridge wait</code> 零轮询唤醒</strong>
+                    </div>
+                    <div className="guide-item-body">
+                      派发任务后主控会在后台执行本地 <code>wait</code> 命令并挂起（<strong>0 Token 消耗、不是卡死</strong>），任务完成自动唤醒；若想免每次终端审批，可将以下二进制路径加入 Antigravity 终端白名单，或直接告知主控“后台放养不用等”。
+                    </div>
+                    {exePath && (
+                      <div className="guide-code-row">
+                        <span className="mono-metric guide-path" title={exePath}>
+                          {exePath}
+                        </span>
+                        <button
+                          type="button"
+                          className="mini-action"
+                          onClick={async () => {
+                            const ok = await copyText(exePath);
+                            flash(ok ? "已复制 agent-bridge 路径" : "复制失败");
+                          }}
+                        >
+                          <IconCopy size={12} stroke={1.75} />
+                          <span>复制路径</span>
+                        </button>
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="guide-item">
+                    <div className="guide-item-head">
+                      <strong>4. 最小权限沙箱与删除保护</strong>
+                    </div>
+                    <div className="guide-item-body">
+                      只读分析与生图默认 <code>read-only</code>，改代码用 <code>workspace-write</code>，默认禁止 <code>danger-full-access</code>；删除会话严格仅限本插件拉起的对话，不会动原生会话。
+                    </div>
+                  </div>
+                </div>
+
+                <div className="composer-foot" style={{ justifyContent: "space-between", paddingTop: 4 }}>
+                  <button
+                    type="button"
+                    className="btn ghost"
+                    onClick={() => handleDismissOnboarding("settings")}
+                  >
+                    前往设置
+                  </button>
+                  <button
+                    type="button"
+                    className="btn primary"
+                    onClick={() => handleDismissOnboarding("none")}
+                  >
+                    我知道了，开始使用
+                  </button>
                 </div>
               </div>
             </div>
