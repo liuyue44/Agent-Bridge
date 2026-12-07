@@ -3,6 +3,8 @@ package core
 import (
 	"context"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -294,5 +296,32 @@ func TestOnboardingSeenPersistence(t *testing.T) {
 	defer reloaded.Close()
 	if !reloaded.OnboardingSeen() {
 		t.Fatal("expected onboardingSeen=true to persist across restarts")
+	}
+}
+
+func TestNormalizeRequestPathsExpandsTilde(t *testing.T) {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		t.Skip("no user home dir")
+	}
+	req := DispatchRequest{
+		Cwd:        "~/work/demo",
+		OutputDir:  "~/out",
+		OutputFile: "~/out/fig.png",
+		Images:     []string{"~/ref/a.png", "/abs/b.png"},
+		AddDirs:    []string{"~"},
+	}
+	normalizeRequestPaths(&req)
+	if req.Cwd != filepath.Join(home, "work", "demo") {
+		t.Fatalf("Cwd = %q", req.Cwd)
+	}
+	if req.OutputDir != filepath.Join(home, "out") || req.OutputFile != filepath.Join(home, "out", "fig.png") {
+		t.Fatalf("OutputDir=%q OutputFile=%q", req.OutputDir, req.OutputFile)
+	}
+	if req.Images[0] != filepath.Join(home, "ref", "a.png") || req.Images[1] != "/abs/b.png" {
+		t.Fatalf("Images = %+v", req.Images)
+	}
+	if req.AddDirs[0] != home {
+		t.Fatalf("AddDirs = %+v", req.AddDirs)
 	}
 }

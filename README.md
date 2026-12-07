@@ -98,7 +98,7 @@ case "$ARCH" in
 esac
 DEST="$HOME/.gemini/config/plugins/antigravity-agent-bridge"
 URL="$(curl -fsSL https://api.github.com/repos/liuyue44/Agent-Bridge/releases/latest | grep -oE "https://[^\"]+-darwin-${ARCH}\.zip" | head -n 1)"
-TMP="$(mktemp -t agent-bridge.XXXXXX.zip)"
+TMP="$(mktemp -t agent-bridge)"
 curl -fsSL "$URL" -o "$TMP"
 mkdir -p "$DEST/bin"
 # 先移除旧二进制（unlink 新 inode），避免覆盖运行中 Mach-O 触发 Apple Silicon 代码签名失效

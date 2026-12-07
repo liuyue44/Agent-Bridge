@@ -708,7 +708,7 @@ export function AppView() {
   }, []);
 
   useEffect(() => {
-    const app = new App({ name: "Antigravity Agent Bridge", version: "0.3.2" }, {});
+    const app = new App({ name: "Antigravity Agent Bridge", version: "0.3.3" }, {});
     appRef.current = app;
     receivedSnapshotRef.current = false;
     let alive = true;
@@ -878,11 +878,12 @@ export function AppView() {
       if (app && canOpenLinks) {
         void app.openLink({ url });
       } else {
-        navigator.clipboard?.writeText(url).catch(() => {});
-        flash("已复制链接地址");
+        void copyText(url).then((ok) => {
+          flash(ok ? "已复制链接地址" : "复制失败");
+        });
       }
     },
-    [canOpenLinks, flash]
+    [canOpenLinks, copyText, flash]
   );
 
   // Filter out Codex headless `exec` batch records by default (Q1=A)
@@ -1976,7 +1977,7 @@ export function AppView() {
                               : "completed"
                         }`}
                       />
-                      <strong>v{updateInfo?.currentVersion || "0.3.2"}</strong>
+                      <strong>v{updateInfo?.currentVersion || "0.3.3"}</strong>
                       {updateInfo?.restartRequired && updateInfo.appliedVersion ? (
                         <span className="mono-metric" style={{ color: "var(--ok, #34d399)" }}>
                           已安装 v{updateInfo.appliedVersion}（请开关插件重载）

@@ -11,6 +11,7 @@ import (
 
 func TestCollectTreeFromPS(t *testing.T) {
 	psSample := "" +
+		"  PID  PPID  PGID    RSS\n" +
 		"  100     1   100   1024\n" +
 		"  200   100   200   2048\n" +
 		"  201   200   200   4096\n" +

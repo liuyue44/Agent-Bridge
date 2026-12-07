@@ -8,12 +8,8 @@ import path from "node:path";
 
 const AGENT_KIND = "__AGENT_KIND__";
 function defaultUnixPipe(): string {
-  const candidate = path.join(os.tmpdir(), "antigravity-agent-bridge.sock");
-  if (Buffer.byteLength(candidate, "utf8") >= 100) {
-    const uid = typeof process.getuid === "function" ? process.getuid() : os.userInfo().uid;
-    return `/tmp/antigravity-agent-bridge-${uid}.sock`;
-  }
-  return candidate;
+  const uid = typeof process.getuid === "function" ? process.getuid() : os.userInfo().uid;
+  return `/tmp/antigravity-agent-bridge-${uid}.sock`;
 }
 
 const DEFAULT_PIPE =

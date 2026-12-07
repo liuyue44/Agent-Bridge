@@ -77,7 +77,11 @@ func (a *Adapter) Dispatch(ctx context.Context, req core.DispatchRequest, emit c
 		beforeImgs := snapshotGeneratedImages(CodexHome(), req.SessionID)
 		sid, text, execErr := a.dispatchManagedExec(ctx, bin, req, emit)
 		if execErr != nil && req.SessionID != "" && strings.Contains(execErr.Error(), "is archived") {
-			if unarchErr := exec.CommandContext(ctx, bin, "unarchive", req.SessionID).Run(); unarchErr == nil {
+			unarchCmd := exec.CommandContext(ctx, bin, "unarchive", req.SessionID)
+			if env := envpath.EnvWithPrependDir(bin); env != nil {
+				unarchCmd.Env = env
+			}
+			if unarchErr := unarchCmd.Run(); unarchErr == nil {
 				sid, text, execErr = a.dispatchManagedExec(ctx, bin, req, emit)
 			}
 		}

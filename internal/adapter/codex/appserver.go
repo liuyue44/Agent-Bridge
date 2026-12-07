@@ -167,7 +167,7 @@ func (a *Adapter) dispatchManagedAppServer(ctx context.Context, bin string, req 
 		"clientInfo": map[string]any{
 			"name":    "codex_vscode",
 			"title":   "Antigravity Agent Bridge",
-			"version": "0.3.2",
+			"version": "0.3.3",
 		},
 	}); err != nil {
 		_ = stdin.Close()

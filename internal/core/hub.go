@@ -5,6 +5,8 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -51,6 +53,7 @@ func newTaskID() string {
 
 // DispatchAsync starts an agent turn in the background and returns immediately.
 func (h *Hub) DispatchAsync(req DispatchRequest) (*TaskRecord, error) {
+	normalizeRequestPaths(&req)
 	ad, err := h.Registry.Get(req.Agent)
 	if err != nil {
 		return nil, err
@@ -539,6 +542,36 @@ func (h *Hub) ListModels(ctx context.Context, agent AgentKind, refresh bool) map
 	}
 	wg.Wait()
 	return out
+}
+
+func normalizeRequestPaths(req *DispatchRequest) {
+	req.Cwd = expandUserPath(req.Cwd)
+	req.OutputDir = expandUserPath(req.OutputDir)
+	req.OutputFile = expandUserPath(req.OutputFile)
+	for i := range req.Images {
+		req.Images[i] = expandUserPath(req.Images[i])
+	}
+	for i := range req.AddDirs {
+		req.AddDirs[i] = expandUserPath(req.AddDirs[i])
+	}
+}
+
+func expandUserPath(p string) string {
+	p = strings.TrimSpace(p)
+	if p == "" || p[0] != '~' {
+		return p
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return p
+	}
+	if p == "~" {
+		return home
+	}
+	if p[1] == '/' || p[1] == '\\' {
+		return filepath.Join(home, filepath.FromSlash(p[2:]))
+	}
+	return p
 }
 
 func trimTitle(s string) string {

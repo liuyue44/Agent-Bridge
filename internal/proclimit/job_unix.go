@@ -251,9 +251,11 @@ func sampleProcessTree(rootPID int) ([]int, uint64) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 
-	out, err := exec.CommandContext(ctx, "/bin/ps", "-axo", "pid=,ppid=,pgid=,rss=").Output()
+	// Use POSIX/BSD-portable `-ax -o pid,ppid,pgid,rss` (macOS BSD ps treats
+	// everything after the first `=` in a single `-o` arg as column 1's header).
+	out, err := exec.CommandContext(ctx, "/bin/ps", "-ax", "-o", "pid,ppid,pgid,rss").Output()
 	if err != nil {
-		out, err = exec.CommandContext(ctx, "ps", "-axo", "pid=,ppid=,pgid=,rss=").Output()
+		out, err = exec.CommandContext(ctx, "ps", "-ax", "-o", "pid,ppid,pgid,rss").Output()
 		if err != nil {
 			return nil, 0
 		}

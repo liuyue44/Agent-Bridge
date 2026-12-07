@@ -13,20 +13,20 @@ import (
 	"time"
 )
 
-const maxUnixSocketPathBytes = 100 // macOS sockaddr_un.sun_path limit is 104 bytes
-
+// DefaultEndpoint uses a fixed per-user path under /tmp rather than $TMPDIR so
+// GUI-launched macOS processes (/var/folders/...) and terminal/subshell clients
+// always meet at the exact same short (<104 byte) Unix socket path.
 func DefaultEndpoint() string {
 	if addr := os.Getenv("AGENT_BRIDGE_PIPE"); addr != "" {
 		return addr
 	}
-	candidate := filepath.Join(os.TempDir(), "antigravity-agent-bridge.sock")
-	if len(candidate) >= maxUnixSocketPathBytes {
-		return fmt.Sprintf("/tmp/antigravity-agent-bridge-%d.sock", os.Getuid())
-	}
-	return candidate
+	return fmt.Sprintf("/tmp/antigravity-agent-bridge-%d.sock", os.Getuid())
 }
 
 func listenPipe(addr string) (net.Listener, error) {
+	if dir := filepath.Dir(addr); dir != "" && dir != "." {
+		_ = os.MkdirAll(dir, 0o700)
+	}
 	ln, err := net.Listen("unix", addr)
 	if errors.Is(err, syscall.EADDRINUSE) {
 		// Leave regular files and sockets belonging to a live server alone.
