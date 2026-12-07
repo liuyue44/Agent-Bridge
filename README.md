@@ -200,9 +200,10 @@ $zip  = $rel.assets | Where-Object { $_.name -like "*-windows-amd64.zip" } | Sel
 $tmp  = Join-Path $env:TEMP $zip.name
 Invoke-WebRequest -Uri $zip.browser_download_url -OutFile $tmp
 $exe  = Join-Path $dest "bin\agent-bridge.exe"
+Get-ChildItem -Path (Join-Path $dest "bin") -Filter "agent-bridge.exe.old*" -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
 if (Test-Path $exe) {
-    Remove-Item -Force "$exe.old" -ErrorAction SilentlyContinue
-    Move-Item -Force $exe "$exe.old"
+    $bak = if (Test-Path "$exe.old") { "$exe.old.$([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds())" } else { "$exe.old" }
+    Move-Item -Force $exe $bak
 }
 New-Item -ItemType Directory -Force -Path $dest | Out-Null
 Expand-Archive -Path $tmp -DestinationPath $dest -Force

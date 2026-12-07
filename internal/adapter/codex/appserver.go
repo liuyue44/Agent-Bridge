@@ -19,6 +19,8 @@ import (
 	"github.com/antigravity/agent-bridge/internal/proclimit"
 )
 
+const bridgeClientVersion = "0.3.8"
+
 type appRPCMsg struct {
 	JSONRPC string          `json:"jsonrpc,omitempty"`
 	ID      json.RawMessage `json:"id,omitempty"`
@@ -162,17 +164,26 @@ func (a *Adapter) dispatchManagedAppServer(ctx context.Context, bin string, req 
 		return nil, fmt.Errorf("%s: unexpected EOF", method)
 	}
 
+	failEarly := func(sid string, rpcErr error) (string, string, error) {
+		wasCanceled := runCtx.Err()
+		cancel()
+		_ = stdin.Close()
+		_ = cmd.Wait()
+		if wasCanceled != nil {
+			return sid, "", wasCanceled
+		}
+		return sid, "", rpcErr
+	}
+
 	// 1. Handshake
 	if _, err := callRPC("initialize", map[string]any{
 		"clientInfo": map[string]any{
 			"name":    "codex_vscode",
 			"title":   "Antigravity Agent Bridge",
-			"version": "0.3.5",
+			"version": bridgeClientVersion,
 		},
 	}); err != nil {
-		_ = stdin.Close()
-		_ = cmd.Wait()
-		return req.SessionID, "", err
+		return failEarly(req.SessionID, err)
 	}
 	_ = writeJSON(map[string]any{"jsonrpc": "2.0", "method": "initialized"})
 
@@ -201,9 +212,7 @@ func (a *Adapter) dispatchManagedAppServer(ctx context.Context, bin string, req 
 				}
 			}
 			if err != nil {
-				_ = stdin.Close()
-				_ = cmd.Wait()
-				return sessID, "", err
+				return failEarly(sessID, err)
 			}
 		}
 	} else {
@@ -219,9 +228,7 @@ func (a *Adapter) dispatchManagedAppServer(ctx context.Context, bin string, req 
 		}
 		rawRes, err := callRPC("thread/start", startParams)
 		if err != nil {
-			_ = stdin.Close()
-			_ = cmd.Wait()
-			return "", "", err
+			return failEarly("", err)
 		}
 		var started struct {
 			Thread struct {
@@ -229,9 +236,7 @@ func (a *Adapter) dispatchManagedAppServer(ctx context.Context, bin string, req 
 			} `json:"thread"`
 		}
 		if err := json.Unmarshal(rawRes, &started); err != nil || started.Thread.ID == "" {
-			_ = stdin.Close()
-			_ = cmd.Wait()
-			return "", "", fmt.Errorf("thread/start returned empty thread id")
+			return failEarly("", fmt.Errorf("thread/start returned empty thread id"))
 		}
 		sessID = started.Thread.ID
 		rekey(sessID)
@@ -280,9 +285,7 @@ func (a *Adapter) dispatchManagedAppServer(ctx context.Context, bin string, req 
 
 	turnRaw, err := callRPC("turn/start", turnParams)
 	if err != nil {
-		_ = stdin.Close()
-		_ = cmd.Wait()
-		return sessID, "", err
+		return failEarly(sessID, err)
 	}
 	var turnResp struct {
 		Turn struct {
@@ -642,6 +645,13 @@ func copyFile(src, dst string) error {
 	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 		return err
 	}
+	srcInfo, err := os.Stat(src)
+	if err != nil {
+		return err
+	}
+	if dstInfo, err := os.Stat(dst); err == nil && os.SameFile(srcInfo, dstInfo) {
+		return nil
+	}
 	in, err := os.Open(src)
 	if err != nil {
 		return err
@@ -651,7 +661,10 @@ func copyFile(src, dst string) error {
 	if err != nil {
 		return err
 	}
-	defer out.Close()
-	_, err = io.Copy(out, in)
-	return err
+	_, copyErr := io.Copy(out, in)
+	closeErr := out.Close()
+	if copyErr != nil {
+		return copyErr
+	}
+	return closeErr
 }

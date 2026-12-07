@@ -86,9 +86,12 @@ if (-not $SkipInstall) {
     New-Item -ItemType Directory -Force -Path (Join-Path $PluginDest "bin") | Out-Null
     Copy-Item -Recurse -Force (Join-Path $RepoRoot "plugin\*") $PluginDest
     $destExe = Join-Path $PluginDest "bin\agent-bridge.exe"
-    $oldExe = "$destExe.old"
+    Get-ChildItem -Path (Join-Path $PluginDest "bin") -Filter "agent-bridge.exe.old*" -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
     if (Test-Path $destExe) {
-        Remove-Item -Force $oldExe -ErrorAction SilentlyContinue
+        $oldExe = "$destExe.old"
+        if (Test-Path $oldExe) {
+            $oldExe = "$destExe.old.$([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds())"
+        }
         Move-Item -Force $destExe $oldExe
     }
     Copy-Item -Force $BinOut $destExe

@@ -600,16 +600,21 @@ func isPluginBinaryPath(rel string) bool {
 	}
 }
 
-// replaceFileAtomic swaps tmpPath into target, falling back to a ".old" rename
-// so running Windows executables can be hot-replaced safely.
+// replaceFileAtomic swaps tmpPath into target, falling back to a ".old" (or
+// timestamped ".old.<ns>") rename so running Windows executables can be
+// hot-replaced safely even across consecutive updates before a restart.
 func replaceFileAtomic(tmpPath, target string) error {
 	if err := os.Rename(tmpPath, target); err == nil {
+		cleanupStaleBackups(target)
 		return nil
 	}
+	cleanupStaleBackups(target)
 	oldPath := target + ".old"
-	_ = os.Remove(oldPath)
 	if err := os.Rename(target, oldPath); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
+		oldPath = fmt.Sprintf("%s.old.%d", target, time.Now().UnixNano())
+		if err2 := os.Rename(target, oldPath); err2 != nil && !errors.Is(err2, os.ErrNotExist) {
+			return err2
+		}
 	}
 	if err := os.Rename(tmpPath, target); err != nil {
 		// Best-effort rollback of the original file.
@@ -617,4 +622,12 @@ func replaceFileAtomic(tmpPath, target string) error {
 		return err
 	}
 	return nil
+}
+
+func cleanupStaleBackups(target string) {
+	if matches, err := filepath.Glob(target + ".old*"); err == nil {
+		for _, m := range matches {
+			_ = os.Remove(m)
+		}
+	}
 }

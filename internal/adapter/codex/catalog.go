@@ -18,6 +18,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/antigravity/agent-bridge/internal/core"
 	"github.com/antigravity/agent-bridge/internal/envpath"
@@ -173,10 +174,10 @@ func expandTilde(p string) string {
 	return p
 }
 
-func loadModels(ctx context.Context, home string) ([]core.ModelInfo, bool, error) {
+func loadModels(ctx context.Context, home string) ([]core.ModelInfo, bool, bool, error) {
 	cfg, err := readConfig(home)
 	if err != nil {
-		return nil, false, err
+		return nil, false, false, err
 	}
 	var paths []string
 	if cfg.catalog != "" {
@@ -225,11 +226,13 @@ func loadModels(ctx context.Context, home string) ([]core.ModelInfo, bool, error
 	}
 
 	// Fallback to official `codex app-server` model/list RPC only when no local catalog
-	// or models_cache.json is present (standard for fresh macOS/Windows installs).
-	usedRPC := false
+	// or models_cache.json is present (standard for fresh macOS/Windows/Linux installs).
+	rpcAttempted := false
+	rpcSucceeded := false
 	if len(models) == 0 {
-		usedRPC = true
+		rpcAttempted = true
 		if rpcModels, rpcErr := queryAppServerModels(ctx, cfg); rpcErr == nil && len(rpcModels) > 0 {
+			rpcSucceeded = true
 			models = rpcModels
 			for _, m := range models {
 				seen[m.ID] = true
@@ -255,9 +258,9 @@ func loadModels(ctx context.Context, home string) ([]core.ModelInfo, bool, error
 	}
 
 	if len(models) == 0 {
-		return nil, usedRPC, catalogErr
+		return nil, rpcAttempted, rpcSucceeded, catalogErr
 	}
-	return models, usedRPC, nil
+	return models, rpcAttempted, rpcSucceeded, nil
 }
 
 func queryAppServerModels(ctx context.Context, cfg codexConfig) ([]core.ModelInfo, error) {
@@ -293,7 +296,7 @@ func queryAppServerModels(ctx context.Context, cfg codexConfig) ([]core.ModelInf
 	}()
 
 	requests := []string{
-		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"codex_vscode","title":"Antigravity Agent Bridge","version":"0.3.5"}}}`,
+		fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"codex_vscode","title":"Antigravity Agent Bridge","version":%q}}}`, bridgeClientVersion),
 		`{"jsonrpc":"2.0","method":"initialized"}`,
 		`{"jsonrpc":"2.0","id":2,"method":"model/list","params":{}}`,
 	}
@@ -412,16 +415,16 @@ func (a *Adapter) ListModels(ctx context.Context, refresh bool) ([]core.ModelInf
 	defer cache.mu.Unlock()
 	cfgChanged := !cfgMod.Equal(cache.cfgModTime) || cfgSize != cache.cfgSize
 	if refresh || cache.home != home || cfgChanged || time.Now().After(cache.expires) {
-		models, usedRPC, err := loadModels(ctx, home)
+		models, rpcAttempted, rpcSucceeded, err := loadModels(ctx, home)
 		if err != nil {
-			if usedRPC {
+			if rpcAttempted {
 				cache.home, cache.cfgModTime, cache.cfgSize = home, cfgMod, cfgSize
 				cache.expires = time.Now().Add(modelCacheTTL)
 			}
 			return nil, err
 		}
 		ttl := modelCacheTTL
-		if usedRPC && len(models) > 0 {
+		if rpcSucceeded {
 			ttl = rpcModelCacheTTL
 		}
 		cache.home, cache.cfgModTime, cache.cfgSize = home, cfgMod, cfgSize
@@ -805,7 +808,11 @@ func readRolloutHistory(ctx context.Context, path string, limit int) ([]core.His
 
 	appendMsg := func(m core.HistoryMessage) {
 		if len(m.Text) > maxText {
-			m.Text = m.Text[:maxText] + "\n… [truncated]"
+			end := maxText
+			for end > 0 && !utf8.RuneStart(m.Text[end]) {
+				end--
+			}
+			m.Text = m.Text[:end] + "\n… [truncated]"
 		}
 		msgs = append(msgs, m)
 		if limit > 0 && len(msgs) > limit*2 {

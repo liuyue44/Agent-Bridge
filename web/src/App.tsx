@@ -586,6 +586,7 @@ export function AppView() {
   const [filterAgent, setFilterAgent] = useState<"all" | AgentKind>("all");
   const [showCodexExec, setShowCodexExec] = useState(false);
   const [selectedKey, setSelectedKey] = useState<string>("");
+  const [transientSession, setTransientSession] = useState<SessionInfo | null>(null);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [sheet, setSheet] = useState<"none" | "new" | "settings" | "onboarding">("none");
   const [copiedId, setCopiedId] = useState("");
@@ -617,6 +618,21 @@ export function AppView() {
   const receivedSnapshotRef = useRef(false);
   const hasModelsRef = useRef(false);
   const onboardingPromptedRef = useRef(false);
+  const selectedKeyRef = useRef<string>("");
+  const sessionsRef = useRef<SessionInfo[]>([]);
+  const transientSessionRef = useRef<SessionInfo | null>(null);
+
+  useLayoutEffect(() => {
+    selectedKeyRef.current = selectedKey;
+  }, [selectedKey]);
+
+  useLayoutEffect(() => {
+    sessionsRef.current = sessions;
+  }, [sessions]);
+
+  useLayoutEffect(() => {
+    transientSessionRef.current = transientSession;
+  }, [transientSession]);
 
   const flash = useCallback((msg: string) => {
     setToast(msg);
@@ -680,23 +696,70 @@ export function AppView() {
 
   const applySnapshot = useCallback((snap: SnapshotPayload | null | undefined) => {
     if (!snap) return;
-    if (snap.focusSessionKey) setSelectedKey(snap.focusSessionKey);
+    if (snap.focusSessionKey) {
+      selectedKeyRef.current = snap.focusSessionKey;
+      setSelectedKey(snap.focusSessionKey);
+    }
     const version = snap.stateVersion;
     if (typeof version !== "number" || version >= stateVerRef.current) {
       if (typeof version === "number") stateVerRef.current = version;
       if (snap.policy) setPolicy(snap.policy);
       const nextSessions = snap.sessions;
+      const nextTasks = Array.isArray(snap.tasks) ? snap.tasks : undefined;
       if (Array.isArray(nextSessions)) {
+        sessionsRef.current = nextSessions;
         setSessions(nextSessions);
-        setSelectedKey((prev) => {
-          if (prev) return prev;
+
+        const curKey = snap.focusSessionKey || selectedKeyRef.current;
+        let nextKey = curKey;
+        if (curKey && !nextSessions.some((s) => s.key === curKey)) {
+          const pendingMarker = ":pending-";
+          const pendingIdx = curKey.indexOf(pendingMarker);
+          let migratedKey = "";
+          if (pendingIdx > 0 && nextTasks) {
+            const taskId = curKey.slice(pendingIdx + pendingMarker.length);
+            const migrated = nextTasks.find(
+              (t) => t.id === taskId && t.sessionKey && t.sessionKey !== curKey
+            );
+            if (migrated) {
+              migratedKey = migrated.sessionKey;
+            }
+          }
+          if (migratedKey) {
+            nextKey = migratedKey;
+            setEventsBySession((evPrev) => {
+              const oldEvs = evPrev[curKey];
+              if (!oldEvs || oldEvs.length === 0) return evPrev;
+              const nextMap = { ...evPrev };
+              delete nextMap[curKey];
+              const existing = nextMap[migratedKey] || [];
+              const seenSeq = new Set(existing.map((e) => e.seq));
+              nextMap[migratedKey] = [
+                ...oldEvs.filter((e) => !seenSeq.has(e.seq)),
+                ...existing,
+              ].sort((a, b) => a.seq - b.seq);
+              return nextMap;
+            });
+          } else if (transientSessionRef.current?.key === curKey) {
+            nextKey = curKey;
+          } else {
+            const first = nextSessions.find(
+              (s) => !(s.agent === "codex" && s.mode === "history" && s.source === "exec")
+            );
+            nextKey = first?.key || nextSessions[0]?.key || "";
+          }
+        } else if (!curKey) {
           const first = nextSessions.find(
             (s) => !(s.agent === "codex" && s.mode === "history" && s.source === "exec")
           );
-          return first?.key || nextSessions[0]?.key || "";
-        });
+          nextKey = first?.key || nextSessions[0]?.key || "";
+        }
+        if (nextKey !== selectedKeyRef.current) {
+          selectedKeyRef.current = nextKey;
+          setSelectedKey(nextKey);
+        }
       }
-      if (Array.isArray(snap.tasks)) setTasks(snap.tasks);
+      if (nextTasks) setTasks(nextTasks);
     }
     if (snap.models) {
       hasModelsRef.current = true;
@@ -716,7 +779,7 @@ export function AppView() {
   }, []);
 
   useEffect(() => {
-    const app = new App({ name: "Antigravity Agent Bridge", version: "0.3.7" }, {});
+    const app = new App({ name: "Antigravity Agent Bridge", version: "0.3.8" }, {});
     appRef.current = app;
     receivedSnapshotRef.current = false;
     let alive = true;
@@ -835,8 +898,10 @@ export function AppView() {
   }, [applySnapshot, callTool]);
 
   const activeSession = useMemo(
-    () => sessions.find((s) => s.key === selectedKey) || null,
-    [sessions, selectedKey]
+    () =>
+      sessions.find((s) => s.key === selectedKey) ||
+      (transientSession && transientSession.key === selectedKey ? transientSession : null),
+    [sessions, selectedKey, transientSession]
   );
 
   // Lazy-load historical transcript when switching session
@@ -1093,6 +1158,9 @@ export function AppView() {
         prompt: newPrompt.trim(),
       });
       if (res?.task?.sessionKey) {
+        transientSessionRef.current = null;
+        setTransientSession(null);
+        selectedKeyRef.current = res.task.sessionKey;
         setSelectedKey(res.task.sessionKey);
         setViewMode("chat");
       }
@@ -1168,21 +1236,20 @@ export function AppView() {
 
   const handleOpenSubagent = (agent: AgentKind, subId: string, parentTitle: string) => {
     const key = `${agent}:${subId}`;
-    setSessions((prev) => {
-      if (prev.some((s) => s.key === key)) return prev;
-      return [
-        {
-          key,
-          agent,
-          sessionId: subId,
-          title: `${parentTitle} / 子代理`,
-          mode: "history",
-          status: "completed",
-          updatedAt: new Date().toISOString(),
-        },
-        ...prev,
-      ];
-    });
+    if (!sessionsRef.current.some((s) => s.key === key)) {
+      const subSess: SessionInfo = {
+        key,
+        agent,
+        sessionId: subId,
+        title: `${parentTitle} / 子代理`,
+        mode: "history",
+        status: "completed",
+        updatedAt: new Date().toISOString(),
+      };
+      transientSessionRef.current = subSess;
+      setTransientSession(subSess);
+    }
+    selectedKeyRef.current = key;
     setSelectedKey(key);
     setViewMode("chat");
   };
@@ -1219,11 +1286,18 @@ export function AppView() {
   const pruneDeletedLocalState = useCallback((deletedKeys: string[]) => {
     if (deletedKeys.length === 0) return;
     const removed = new Set(deletedKeys);
-    setSessions((prev) => {
-      const remaining = prev.filter((s) => !removed.has(s.key));
-      setSelectedKey((cur) => (removed.has(cur) ? remaining[0]?.key || "" : cur));
-      return remaining;
-    });
+    const remaining = sessionsRef.current.filter((s) => !removed.has(s.key));
+    sessionsRef.current = remaining;
+    setSessions(remaining);
+    if (transientSessionRef.current && removed.has(transientSessionRef.current.key)) {
+      transientSessionRef.current = null;
+      setTransientSession(null);
+    }
+    if (removed.has(selectedKeyRef.current)) {
+      const nextKey = remaining[0]?.key || "";
+      selectedKeyRef.current = nextKey;
+      setSelectedKey(nextKey);
+    }
     setTasks((prev) => prev.filter((t) => !removed.has(t.sessionKey)));
     setEventsBySession((prev) => {
       const next = { ...prev };
@@ -2018,7 +2092,7 @@ export function AppView() {
                               : "completed"
                         }`}
                       />
-                      <strong>v{updateInfo?.currentVersion || "0.3.7"}</strong>
+                      <strong>v{updateInfo?.currentVersion || "0.3.8"}</strong>
                       {updateInfo?.restartRequired && updateInfo.appliedVersion ? (
                         <span className="mono-metric" style={{ color: "var(--ok, #34d399)" }}>
                           已安装 v{updateInfo.appliedVersion}（请开关插件重载）

@@ -2,6 +2,19 @@
 
 本文件记录 **Antigravity Agent Bridge** 各版本的主要功能更新与问题修复。
 
+## v0.3.8 (2026-12-07)
+
+### 问题修复
+- **修复看板新建会话 `pending-` 迁移失焦空屏 & 子代理视图被轮询冲白**：从看板「新任务」派发新会话后，后端拿到真实 UUID 迁移会话键时，前端自动跟随 `tasks` 中的新 `sessionKey` 并合并首条本地事件，不再退回空白引导页；嵌套 L2 子代理改为独立暂存状态，不再被后台快照轮询覆盖；消除 `pruneDeletedLocalState` 中的嵌套 `setState` 调用。
+- **修复 `agent-bridge wait` 超时抢先断连丢结构化 JSON**：客户端传输上下文在服务端等待超时基础上额外预留 5 秒宽限并接入 `SIGINT`/`SIGTERM` 优雅退出，确保任务超时时始终完整输出服务端回传的结构化 `timedOut: true` JSON；同时限幅 `--timeout >= 1`。
+- **修复 Codex 生图同路径零字节截断风险与 `app-server` 握手期中止语义**：`copyFile` 增加 `os.SameFile` 判重并校验 `Close()` 落盘错误；`initialize` / `thread/*` / `turn/start` 任一早退分支统一先保存取消状态再终止子进程，防止 `cmd.Wait()` 阻塞并保真 `context.Canceled`；同步统一 `clientInfo.version`。
+- **修复 Codex `model/list` RPC 临时失败误锁 60 分钟缓存**：区分 `rpcAttempted` 与 `rpcSucceeded`，仅 RPC 成功拉回模型时启用 60 分钟长缓存，失败兜底仅保持 5 分钟冷却。
+- **修复中文长历史消息截断产生乱码**：Codex 与 Pi/OMP 历史截断统一回退至 `utf8.RuneStart` 字符边界，避免按字节切碎多字节汉字。
+- **修复 `pi` / `omp` 启动期中止报错**：`Hub.ControlSession("abort")` 若已成功取消对应后台任务，容忍子进程尚未入池时的 `no active RPC session` 报错。
+- **修复 Windows 连续热更新冲突**：当未重启插件连续更新两次时，旧 `.old` 仍被运行中进程占用会导致重命名失败；`updater`、安装脚本与 README 均改为清理可删旧备份并在冲突时回退时间戳备份名 `.old.<ns>`。
+
+---
+
 ## v0.3.7 (2026-12-07)
 
 ### 问题修复

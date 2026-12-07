@@ -4,8 +4,10 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/antigravity/agent-bridge/internal/core"
 	"github.com/klauspost/compress/zstd"
@@ -293,5 +295,64 @@ func TestParseAppServerModelList(t *testing.T) {
 	}
 	if models[1].ID != "gpt-5.4" || !models[1].IsDefault || models[1].DefaultReasoning != "high" {
 		t.Fatalf("expected cfg.model/cfg.reasoning to override default, got %+v", models[1])
+	}
+}
+
+func TestCopyFileSamePathDoesNotTruncate(t *testing.T) {
+	dir := t.TempDir()
+	img := filepath.Join(dir, "gen.png")
+	want := []byte("real-png-binary-content")
+	if err := os.WriteFile(img, want, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := copyFile(img, img); err != nil {
+		t.Fatalf("copyFile same path: %v", err)
+	}
+	got, err := os.ReadFile(img)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != string(want) {
+		t.Fatalf("same-path copy corrupted file: got %q, want %q", string(got), string(want))
+	}
+}
+
+func TestReadRolloutHistoryUTF8SafeTruncation(t *testing.T) {
+	dir := t.TempDir()
+	rollout := filepath.Join(dir, "rollout-2026-12-07T00-00-00-11111111-1111-1111-1111-111111111111.jsonl")
+	// 5000 three-byte Chinese chars = 15000 bytes (> 12 KiB maxText), deliberately crossing byte boundary.
+	longText := strings.Repeat("汉", 5000)
+	line := `{"timestamp":"2026-12-07T00:00:00Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"` + longText + `"}]}}` + "\n"
+	if err := os.WriteFile(rollout, []byte(line), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	msgs, err := readRolloutHistory(context.Background(), rollout, 20)
+	if err != nil || len(msgs) != 1 {
+		t.Fatalf("readRolloutHistory: len=%d err=%v", len(msgs), err)
+	}
+	if !utf8.ValidString(msgs[0].Text) {
+		t.Fatalf("truncated rollout history produced invalid UTF-8")
+	}
+	if !strings.HasSuffix(msgs[0].Text, "\n… [truncated]") {
+		t.Fatalf("expected truncation suffix, got tail %q", msgs[0].Text[len(msgs[0].Text)-30:])
+	}
+}
+
+func TestModelCacheUsesShortCooldownWhenRPCFails(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("CODEX_HOME", home)
+	t.Setenv("CODEX_CLI_PATH", "")
+	t.Setenv("LOCALAPPDATA", "")
+	t.Setenv("PATH", t.TempDir())
+	_ = os.WriteFile(filepath.Join(home, "config.toml"), []byte("model = \"custom-model\"\n"), 0o644)
+
+	ad := New()
+	models, err := ad.ListModels(context.Background(), true)
+	if err != nil || len(models) != 1 {
+		t.Fatalf("ListModels fallback: models=%+v err=%v", models, err)
+	}
+	ttlRemaining := time.Until(ad.models.expires)
+	if ttlRemaining > modelCacheTTL+time.Minute {
+		t.Fatalf("failed RPC fallback must not lock 60m cache, got TTL %v", ttlRemaining)
 	}
 }

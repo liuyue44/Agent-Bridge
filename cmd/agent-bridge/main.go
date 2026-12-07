@@ -25,7 +25,7 @@ import (
 	"github.com/antigravity/agent-bridge/internal/updater"
 )
 
-const version = "0.3.7"
+const version = "0.3.8"
 
 func main() {
 	args := os.Args[1:]
@@ -199,10 +199,18 @@ func runWait(args []string) int {
 		return 2
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(*timeoutSec)*time.Second)
+	if *timeoutSec < 1 {
+		*timeoutSec = 1
+	}
+	waitTimeout := time.Duration(*timeoutSec) * time.Second
+	sigCtx, stopSig := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stopSig()
+	// Give the client transport a 5s grace margin beyond the server-side wait timeout
+	// so the server can flush its structured timedOut=true JSON before the pipe closes.
+	ctx, cancel := context.WithTimeout(sigCtx, waitTimeout+5*time.Second)
 	defer cancel()
 
-	resp, err := ipc.WaitTasks(ctx, *pipeAddr, ids, *mode, time.Duration(*timeoutSec)*time.Second)
+	resp, err := ipc.WaitTasks(ctx, *pipeAddr, ids, *mode, waitTimeout)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "wait failed: %v\n", err)
 		return 1

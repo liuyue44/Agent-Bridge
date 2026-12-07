@@ -393,6 +393,7 @@ func (h *Hub) ControlSession(ctx context.Context, agent AgentKind, sessionID str
 	if err != nil {
 		return err
 	}
+	canceledAny := false
 	if act.Action == "abort" && sessionID != "" {
 		key := MakeSessionKey(agent, sessionID)
 		for _, t := range h.Store.ListTasks(0) {
@@ -402,11 +403,15 @@ func (h *Hub) ControlSession(ctx context.Context, agent AgentKind, sessionID str
 				h.mu.Unlock()
 				if cancel != nil {
 					cancel()
+					canceledAny = true
 				}
 			}
 		}
 	}
 	if err := ad.Control(ctx, sessionID, act); err != nil {
+		if act.Action == "abort" && canceledAny {
+			return nil
+		}
 		return err
 	}
 	if act.Action == "set_model" {

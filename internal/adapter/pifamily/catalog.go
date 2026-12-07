@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/antigravity/agent-bridge/internal/core"
 	"github.com/antigravity/agent-bridge/internal/envpath"
@@ -285,7 +286,11 @@ func readSessionHistory(ctx context.Context, path string, limit int) ([]core.His
 
 	appendMsg := func(m core.HistoryMessage) {
 		if len(m.Text) > maxText {
-			m.Text = m.Text[:maxText] + "\n… [truncated]"
+			end := maxText
+			for end > 0 && !utf8.RuneStart(m.Text[end]) {
+				end--
+			}
+			m.Text = m.Text[:end] + "\n… [truncated]"
 		}
 		msgs = append(msgs, m)
 		if limit > 0 && len(msgs) > limit*2 {
