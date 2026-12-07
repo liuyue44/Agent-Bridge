@@ -40,8 +40,10 @@ jobs:
           GOOS=windows GOARCH=amd64 go vet ./...
           GOOS=darwin GOARCH=arm64 go vet ./...
           GOOS=darwin GOARCH=amd64 go vet ./...
+          GOOS=linux GOARCH=amd64 go vet ./...
+          GOOS=linux GOARCH=arm64 go vet ./...
 
-      - name: Build Windows & macOS binaries and package plugins
+      - name: Build Windows, macOS & Linux binaries and package plugins
         run: |
           set -euo pipefail
           TAG="${GITHUB_REF_NAME}"
@@ -78,6 +80,8 @@ jobs:
           package_target windows amd64 agent-bridge.exe
           package_target darwin arm64 agent-bridge
           package_target darwin amd64 agent-bridge
+          package_target linux amd64 agent-bridge
+          package_target linux arm64 agent-bridge
 
           cat "${OUT}/SHA256SUMS.txt"
 

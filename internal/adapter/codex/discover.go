@@ -74,6 +74,11 @@ func ResolveBinary() (path string, version string, err error) {
 			return p, v, nil
 		}
 	}
+	if runtime.GOOS == "linux" {
+		if p, v := resolveLinuxCodex(); p != "" {
+			return p, v, nil
+		}
+	}
 
 	return "", "", errors.New("codex CLI not found in CODEX_CLI_PATH, standard install locations, or PATH")
 }
@@ -118,6 +123,34 @@ func resolveDarwinCodex() (string, string) {
 	for _, c := range candidates {
 		if isExecutableFile(c) {
 			return c, ""
+		}
+	}
+	return "", ""
+}
+
+func resolveLinuxCodex() (string, string) {
+	home, _ := os.UserHomeDir()
+	var candidates []string
+	if home != "" {
+		candidates = append(candidates,
+			filepath.Join(home, ".codex", "bin", "codex"),
+			filepath.Join(home, ".local", "bin", "codex"),
+			filepath.Join(home, ".npm-global", "bin", "codex"),
+			filepath.Join(home, ".npm", "bin", "codex"),
+			filepath.Join(home, ".local", "share", "pnpm", "codex"),
+			filepath.Join(home, ".volta", "bin", "codex"),
+			filepath.Join(home, ".bun", "bin", "codex"),
+			filepath.Join(home, ".linuxbrew", "bin", "codex"),
+		)
+	}
+	candidates = append(candidates,
+		"/home/linuxbrew/.linuxbrew/bin/codex",
+		"/usr/local/bin/codex",
+	)
+	for _, c := range candidates {
+		if isExecutableFile(c) {
+			v, _ := parseCLIVersion(filepath.Base(filepath.Dir(c)))
+			return c, v.value
 		}
 	}
 	return "", ""

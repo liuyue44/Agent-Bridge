@@ -223,3 +223,63 @@ func TestDarwinAssetMatchingAndExecutableBit(t *testing.T) {
 		t.Fatalf("expected executable bit on %s, got mode %o", binPath, info.Mode().Perm())
 	}
 }
+
+func TestLinuxAssetMatchingAndExecutableBit(t *testing.T) {
+	assetName := "antigravity-agent-bridge-v0.3.6-linux-amd64.zip"
+	zipBytes, zipSHA := buildTestZip(t, map[string]string{
+		"plugin.json":      `{"name":"antigravity-agent-bridge","version":"0.3.6"}`,
+		"mcp_config.json":  `{"mcpServers":{"bridge":{"command":"bin/agent-bridge","args":["serve-mcp","--data-dir=${PLUGIN_DATA}"]}}}`,
+		"bin/agent-bridge": "#!/bin/sh\necho ok\n",
+	})
+
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/test/repo/releases/latest":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"tag_name": "v0.3.6",
+				"assets": []map[string]any{
+					{"name": "antigravity-agent-bridge-v0.3.6-windows-amd64.zip", "browser_download_url": srv.URL + "/dl/win.zip"},
+					{"name": "antigravity-agent-bridge-v0.3.6-darwin-arm64.zip", "browser_download_url": srv.URL + "/dl/mac.zip"},
+					{"name": assetName, "browser_download_url": srv.URL + "/dl/" + assetName},
+					{"name": "SHA256SUMS.txt", "browser_download_url": srv.URL + "/dl/SHA256SUMS.txt"},
+				},
+			})
+		case "/dl/" + assetName:
+			_, _ = w.Write(zipBytes)
+		case "/dl/SHA256SUMS.txt":
+			_, _ = w.Write([]byte(zipSHA + "  " + assetName + "\n"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	pluginDir := t.TempDir()
+	opts := Options{
+		Repo:           "test/repo",
+		CurrentVersion: "0.3.5",
+		PluginDir:      pluginDir,
+		APIBase:        srv.URL,
+		GOOS:           "linux",
+		GOARCH:         "amd64",
+		HTTPClient:     srv.Client(),
+	}
+
+	res, err := Apply(context.Background(), opts, false)
+	if err != nil {
+		t.Fatalf("Apply linux asset: %v", err)
+	}
+	if !res.Updated || res.AssetName != assetName {
+		t.Fatalf("unexpected linux ApplyResult: %+v", res)
+	}
+
+	binPath := filepath.Join(pluginDir, "bin", "agent-bridge")
+	info, err := os.Stat(binPath)
+	if err != nil {
+		t.Fatalf("stat extracted linux binary: %v", err)
+	}
+	if runtime.GOOS != "windows" && info.Mode().Perm()&0o111 == 0 {
+		t.Fatalf("expected executable bit on %s, got mode %o", binPath, info.Mode().Perm())
+	}
+}

@@ -2,6 +2,20 @@
 
 本文件记录 **Antigravity Agent Bridge** 各版本的主要功能更新与问题修复。
 
+## v0.3.6 (2026-12-07)
+
+### 新增功能
+- **正式支持 Linux 桌面版（`linux/amd64` & `linux/arm64`）**：
+  - 新增原生 Linux 剪贴板后端（`clipboard_linux.go`），自动识别 Wayland（`wl-copy`）与 X11 / XWayland（`xclip` / `xsel`），并分离后台选区守护进程防阻塞；
+  - 扩展 GUI `PATH` 自动补全与 CLI 发现至 Linux（探测 Linux login shell，兼容 `/bin/bash` / `/bin/sh` / `fish`，自动扫描 Linuxbrew、`~/.local/share/pnpm`、`~/.npm/bin`、`~/.codex/bin` 与 `/snap/bin`）；
+  - 进程树 RSS 采样统一采用 POSIX 标准 `ps -A -o pid,ppid,pgid,rss`（兼顾 Linux `procps-ng` 零警告与 macOS BSD `ps`）；
+  - `scripts/build-install.sh` 升级为 macOS & Linux 通用构建安装脚本，GitHub Releases 同步产出 `linux-amd64` / `linux-arm64` 插件包并支持看板内一键更新。
+
+### 界面优化
+- **会话列表改为全宽度按需抽屉**：移除宽屏自动常驻展开的左侧会话栏，窄屏与宽屏下均默认隐藏收起（留出 100% 聊天视野），仅点击顶部「会话」时从左侧滑出，支持点击遮罩、选完会话或按 `Esc` 立即收起。
+
+---
+
 ## v0.3.5 (2026-12-07)
 
 ### 新增功能

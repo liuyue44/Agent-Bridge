@@ -62,6 +62,9 @@ type StreamEvent = BridgeEvent & { firstSeq?: number };
 const IS_MAC =
   typeof navigator !== "undefined" &&
   /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent);
+const IS_WINDOWS =
+  typeof navigator !== "undefined" &&
+  /Win/i.test(navigator.platform || navigator.userAgent);
 
 const MANUAL_DISPATCH_RULE =
   "除非我明确点名要求使用 Codex、OMP 或 Pi，否则所有编码、排查与修改任务都由你直接完成，不要主动调用 `agent_dispatch`。";
@@ -712,7 +715,7 @@ export function AppView() {
   }, []);
 
   useEffect(() => {
-    const app = new App({ name: "Antigravity Agent Bridge", version: "0.3.5" }, {});
+    const app = new App({ name: "Antigravity Agent Bridge", version: "0.3.6" }, {});
     appRef.current = app;
     receivedSnapshotRef.current = false;
     let alive = true;
@@ -1387,6 +1390,15 @@ export function AppView() {
     );
   };
 
+  useEffect(() => {
+    if (!drawerOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setDrawerOpen(false);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [drawerOpen]);
+
   return (
     <div className="shell">
       {/* Row 1: Compact Header */}
@@ -1400,7 +1412,7 @@ export function AppView() {
             type="button"
             className={`btn ghost ${drawerOpen ? "active-toggle" : ""}`}
             onClick={() => setDrawerOpen((v) => !v)}
-            title="打开会话列表（先选 Agent，再选对话）"
+            title="展开或收起会话抽屉（先选 Agent，再选对话）"
           >
             <IconLayoutSidebar size={15} stroke={1.75} />
             <span>会话 ({visibleCatalogSessions.length})</span>
@@ -1908,7 +1920,13 @@ export function AppView() {
                     <label>工作目录 (可选)</label>
                     <input
                       className="input"
-                      placeholder={IS_MAC ? "如 /Users/you/my-project" : "如 E:\\my-project"}
+                      placeholder={
+                        IS_MAC
+                          ? "如 /Users/you/my-project"
+                          : IS_WINDOWS
+                            ? "如 E:\\my-project"
+                            : "如 /home/you/my-project"
+                      }
                       value={newCwd}
                       onChange={(e) => setNewCwd(e.target.value)}
                     />
@@ -1982,7 +2000,7 @@ export function AppView() {
                               : "completed"
                         }`}
                       />
-                      <strong>v{updateInfo?.currentVersion || "0.3.5"}</strong>
+                      <strong>v{updateInfo?.currentVersion || "0.3.6"}</strong>
                       {updateInfo?.restartRequired && updateInfo.appliedVersion ? (
                         <span className="mono-metric" style={{ color: "var(--ok, #34d399)" }}>
                           已安装 v{updateInfo.appliedVersion}（请开关插件重载）

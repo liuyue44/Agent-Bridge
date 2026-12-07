@@ -5,7 +5,7 @@ description: 通过 Antigravity Agent Bridge 统一调度本机 Codex、OMP 与 
 
 # Antigravity Agent Bridge 协作指南
 
-本插件由单文件 Go 二进制驱动（支持 Windows 与 macOS），提供 MCP App（右侧实时看板 + 调度工具）、Windows Named Pipe / Unix Socket 异步等待回传、每会话进程树内存控制（Windows Job Object / macOS 进程组），以及 Codex 原生 `app-server` 通道（新建对话默认在 Codex 桌面版可见）。
+本插件由单文件 Go 二进制驱动（支持 Windows、macOS 与 Linux），提供 MCP App（右侧实时看板 + 调度工具）、Windows Named Pipe / Unix Socket 异步等待回传、每会话进程树内存控制（Windows Job Object / Unix 进程组），以及 Codex 原生 `app-server` 通道（新建对话默认在 Codex 桌面版可见）。
 
 ## 标准协作流程
 

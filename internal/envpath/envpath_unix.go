@@ -33,7 +33,7 @@ func Ensure() {
 		existing := os.Getenv("PATH")
 
 		var shellDirs []string
-		if runtime.GOOS == "darwin" {
+		if runtime.GOOS == "darwin" || runtime.GOOS == "linux" {
 			shellDirs = probeLoginShellPath()
 		}
 		staticDirs := existingUserToolDirs(home)
@@ -125,8 +125,22 @@ func probeLoginShellPath() []string {
 }
 
 func buildShellProbeArgs(shell string) (string, []string) {
+	return buildShellProbeArgsForOS(shell, runtime.GOOS)
+}
+
+func defaultPOSIXShell(goos string) string {
+	if goos == "darwin" {
+		return "/bin/zsh"
+	}
+	if _, err := os.Stat("/bin/bash"); err == nil {
+		return "/bin/bash"
+	}
+	return "/bin/sh"
+}
+
+func buildShellProbeArgsForOS(shell, goos string) (string, []string) {
 	if shell == "" {
-		shell = "/bin/zsh"
+		shell = defaultPOSIXShell(goos)
 	}
 	posixCmd := `printf '\n` + pathMarker + `%s` + pathMarker + `\n' "$PATH"`
 	switch strings.ToLower(filepath.Base(shell)) {
@@ -136,8 +150,8 @@ func buildShellProbeArgs(shell string) (string, []string) {
 	case "zsh", "bash", "sh", "ksh", "dash":
 		return shell, []string{"-lc", posixCmd}
 	default:
-		// Non-POSIX shells (e.g. nu, tcsh, csh) use incompatible syntax; fall back to /bin/zsh.
-		return "/bin/zsh", []string{"-lc", posixCmd}
+		// Non-POSIX shells (e.g. nu, tcsh, csh) use incompatible syntax; fall back to the OS POSIX shell.
+		return defaultPOSIXShell(goos), []string{"-lc", posixCmd}
 	}
 }
 
@@ -170,17 +184,23 @@ func existingUserToolDirs(home string) []string {
 			filepath.Join(home, "Library", "pnpm"),
 			filepath.Join(home, ".local", "share", "pnpm"),
 			filepath.Join(home, ".npm-global", "bin"),
+			filepath.Join(home, ".npm", "bin"),
 			filepath.Join(home, ".local", "bin"),
 			filepath.Join(home, ".omp", "bin"),
 			filepath.Join(home, ".cargo", "bin"),
 			filepath.Join(home, "go", "bin"),
+			filepath.Join(home, ".linuxbrew", "bin"),
+			filepath.Join(home, ".linuxbrew", "sbin"),
 		)
 	}
 	candidates = append(candidates,
 		"/opt/homebrew/bin",
 		"/opt/homebrew/sbin",
+		"/home/linuxbrew/.linuxbrew/bin",
+		"/home/linuxbrew/.linuxbrew/sbin",
 		"/usr/local/bin",
 		"/usr/local/sbin",
+		"/snap/bin",
 	)
 
 	out := make([]string, 0, len(candidates))

@@ -497,7 +497,7 @@ textarea:focus-visible {
   }
 }
 
-/* Session Drawer / Left Sidebar */
+/* Session Drawer (collapsed by default across all widths; opened on demand via 「会话」) */
 .sidebar {
   display: none;
   width: 276px;
@@ -506,15 +506,6 @@ textarea:focus-visible {
   background: var(--bg-2);
   flex-direction: column;
   min-height: 0;
-}
-
-@media (min-width: 780px) {
-  .sidebar {
-    display: flex;
-  }
-  .drawer-backdrop {
-    display: none;
-  }
 }
 
 .sidebar.drawer-open {

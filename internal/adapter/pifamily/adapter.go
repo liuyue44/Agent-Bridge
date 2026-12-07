@@ -119,7 +119,7 @@ func NewOMP(hot core.HotBridge) *Adapter {
 }
 
 func unixExtraBinPaths(home, name string, extra ...string) []string {
-	out := make([]string, 0, len(extra)+8)
+	out := make([]string, 0, len(extra)+12)
 	out = append(out, extra...)
 	if home != "" {
 		out = append(out,
@@ -127,11 +127,15 @@ func unixExtraBinPaths(home, name string, extra ...string) []string {
 			filepath.Join(home, ".volta", "bin", name),
 			filepath.Join(home, ".bun", "bin", name),
 			filepath.Join(home, "Library", "pnpm", name),
+			filepath.Join(home, ".local", "share", "pnpm", name),
 			filepath.Join(home, ".npm-global", "bin", name),
+			filepath.Join(home, ".npm", "bin", name),
+			filepath.Join(home, ".linuxbrew", "bin", name),
 		)
 	}
 	out = append(out,
 		filepath.Join("/opt/homebrew/bin", name),
+		filepath.Join("/home/linuxbrew/.linuxbrew/bin", name),
 		filepath.Join("/usr/local/bin", name),
 	)
 	return out

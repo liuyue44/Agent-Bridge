@@ -75,16 +75,20 @@ func TestEnvWithPrependDir(t *testing.T) {
 }
 
 func TestBuildShellProbeArgs(t *testing.T) {
-	sh, args := buildShellProbeArgs("/opt/homebrew/bin/fish")
+	sh, args := buildShellProbeArgsForOS("/opt/homebrew/bin/fish", "darwin")
 	if sh != "/opt/homebrew/bin/fish" || len(args) != 2 || args[0] != "-lc" || args[1] == "" {
 		t.Fatalf("unexpected fish probe args: sh=%q args=%v", sh, args)
 	}
-	sh2, _ := buildShellProbeArgs("/opt/homebrew/bin/nu")
+	sh2, _ := buildShellProbeArgsForOS("/opt/homebrew/bin/nu", "darwin")
 	if sh2 != "/bin/zsh" {
-		t.Fatalf("expected non-POSIX shell to fall back to /bin/zsh, got %q", sh2)
+		t.Fatalf("expected non-POSIX shell on darwin to fall back to /bin/zsh, got %q", sh2)
 	}
-	sh3, _ := buildShellProbeArgs("/bin/zsh")
-	if sh3 != "/bin/zsh" {
-		t.Fatalf("expected /bin/zsh, got %q", sh3)
+	sh3, _ := buildShellProbeArgsForOS("/usr/bin/nu", "linux")
+	if sh3 != "/bin/bash" && sh3 != "/bin/sh" {
+		t.Fatalf("expected non-POSIX shell on linux to fall back to /bin/bash or /bin/sh, got %q", sh3)
+	}
+	sh4, _ := buildShellProbeArgsForOS("/bin/zsh", "darwin")
+	if sh4 != "/bin/zsh" {
+		t.Fatalf("expected /bin/zsh, got %q", sh4)
 	}
 }
