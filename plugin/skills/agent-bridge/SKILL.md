@@ -17,7 +17,7 @@ description: 通过 Antigravity Agent Bridge 统一调度本机 Codex、OMP 与 
      - `agent`：`codex` / `omp` / `pi`
      - `prompt`：具体指令（派给 Codex / GPT 时务必写清最小验收范围，要求精简校验、避免反复复检与冗余防御代码）
      - `cwd`：**始终传入当前 Antigravity 对话的工作区路径**，确保会话归属正确且生图自动落盘到工作区
-     - `model` / `reasoning_effort`：用户未指定时**省略不传**，直接沿用本机配置（Codex 默认沿用 `config.toml` 的 `gpt-6.2-sol` + `max`）；用户明确指定时必须原样透传
+     - `model` / `reasoning_effort`：用户未指定时**省略不传**，直接沿用本机配置（Codex 默认沿用 `~/.codex/config.toml` 的默认模型与思考强度）；用户明确指定时必须原样透传
      - `sandbox`：由主控显式指定（只读分析与纯生图传 `read-only`，代码修改传 `workspace-write`，禁止默认 `danger-full-access`）
      - `alias`：同 Agent 多并发时指定可读别名（如 `codex-api`、`omp-test`）
      - `session_id` + `resume: true`：在已有会话上续聊（Codex 归档会话会自动尝试 `unarchive`）

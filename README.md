@@ -194,6 +194,61 @@ pwsh -NoProfile -File .\scripts\build-install.ps1 -SkipInstall
 
 ---
 
+## 使用行为与常见配置（怎么改）
+
+### 1. 自动派发规则（为什么没写规则也会自己派发？怎么关？）
+
+本插件内置了常驻规则 [plugin/rules/AGENTS.md](./plugin/rules/AGENTS.md)。启用插件后会自动生效：
+
+- **1–2 步简单读改**：由 Antigravity 主控直接完成；
+- **多文件编码、迭代编译调试、深度代码审计、多并发或 Codex 原生生图**：主控会自动通过 `agent_dispatch` 派发给本机已安装的 `codex` / `omp` / `pi` 异步执行，以节省主控额度。
+
+**怎么改成“只在我点名时才派发”（不自动外包）？**
+- **推荐（更新插件不丢失）**：在你自己的全局规则文件（`~/.gemini/GEMINI.md` 或工作区 `AGENTS.md`）中加一条覆盖规则：
+  ```markdown
+  除非我明确点名要求使用 Codex、OMP 或 Pi，否则所有编码、排查与修改任务都由你直接完成，不要主动调用 `agent_dispatch`。
+  ```
+- **直接改插件文件**：编辑或删除 `~/.gemini/config/plugins/antigravity-agent-bridge/rules/AGENTS.md`（Windows 为 `%USERPROFILE%\.gemini\config\plugins\antigravity-agent-bridge\rules\AGENTS.md`）后重新开关插件即可（注意：后续使用一键更新时会恢复插件自带版本）。
+
+### 2. 默认模型与思考强度（谁决定的？怎么改？）
+
+**完全由你本机 Agent 自己的配置决定**，插件不会写死默认模型：
+
+- **改 Codex 默认模型**：直接编辑 `~/.codex/config.toml`（Windows 为 `%USERPROFILE%\.codex\config.toml`）：
+  ```toml
+  model = "gpt-5.4"
+  model_reasoning_effort = "high"
+  ```
+  未指定时插件会省略 `model` / `reasoning_effort` 参数直接沿用该配置；右侧看板下拉框也会自动读取并标注「默认」。
+- **改 OMP / Pi 默认模型**：使用各自 CLI 的本机默认配置即可。
+- **单次临时切换**：直接在对话里指定（如“用 Codex 的 xxx 模型、medium 思考”），或在右侧看板底部输入栏的**模型 / 推理强度**下拉框中选择。
+
+### 3. 派发后 `agent-bridge wait ...` 等待机制（为什么停住？怎么免审批 / 改等待方式？）
+
+派发任务后，主控会在后台执行一条 `agent-bridge wait <task_id>` 命令并立即挂起，这是插件的**零轮询唤醒机制**，不是卡死：
+
+- **为什么这样设计**：`wait` 只通过本机 Named Pipe（Windows）或 Unix Domain Socket（macOS）阻塞等待任务完成，不联网、不改文件、几乎不占 CPU，且能让 Antigravity 主控在等待期间 **0 Token 消耗**；任务完成后自动退出并把精简结果交回主控继续后续步骤。
+- **不想每次都点审批放行怎么改**：
+  - 首次弹窗询问是否运行 `agent-bridge wait ...` 时，在 Antigravity 权限提示中选择允许 / 记住；
+  - 或在 Antigravity **Settings -> Agent -> Terminal**（终端命令自动执行 / 白名单）中，将本机二进制路径加入白名单：
+    - macOS：`~/.gemini/config/plugins/antigravity-agent-bridge/bin/agent-bridge`
+    - Windows：`%USERPROFILE%\.gemini\config\plugins\antigravity-agent-bridge\bin\agent-bridge.exe`
+- **想改成“后台放养不阻塞主控”怎么改**：
+  - 单次：派发时直接说“派给 Codex 后台放养，不用等”；
+  - 长期：在你的全局规则 `~/.gemini/GEMINI.md` 中加上“调用 `agent_dispatch` 后不要执行 `waitCommand`，由我在右侧 Agent Bridge 看板查看进度并手动点击「回传」”。
+- **超时与截断调整**：默认 `--timeout 1800`（30 分钟）、`--max-result-chars 12000`（不重复回显 prompt）；结果被截断时主控会按需调用 `agent_get_task` 取全文。
+
+### 4. 安全边界与常用自定义项
+
+- **沙箱与删除保护**：只读分析/生图默认 `read-only`，代码修改使用 `workspace-write`，默认禁止 `danger-full-access`；看板里的单条/批量删除**仅允许删除本插件拉起的会话**，Codex Desktop 或终端原生对话受保护不会被删。
+- **内存阈值调整**：直接在右侧看板右上角「设置（⚙）」中修改软预警阈值（默认 `1536 MB`）与单会话进程树硬上限，自动保存生效。
+- **常用环境变量覆盖**（可在 `mcp_config.json` 的 `env` 或系统环境中设置）：
+  - `CODEX_CLI_PATH`：强制指定特定路径的 `codex` 可执行文件；
+  - `CODEX_HOME`：自定义 Codex 配置与会话目录（默认 `~/.codex`）；
+  - `AGENT_BRIDGE_PIPE`：自定义本地 Named Pipe / Unix Socket 路径。
+
+---
+
 ## CLI 子命令速查
 
 > Windows 上二进制名为 `agent-bridge.exe`，macOS 上为 `agent-bridge`。
