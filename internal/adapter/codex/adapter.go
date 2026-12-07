@@ -176,6 +176,7 @@ func (a *Adapter) dispatchManagedExec(ctx context.Context, bin string, req core.
 	defer a.untrack(trackKey, cancel)
 
 	cmd := exec.CommandContext(runCtx, bin, args...)
+	proclimit.ConfigureCmd(cmd)
 	if isResume && req.Cwd != "" {
 		cmd.Dir = req.Cwd
 	}

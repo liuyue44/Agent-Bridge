@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -66,12 +67,21 @@ func New(profile Profile, hot core.HotBridge) *Adapter {
 
 func NewPI(hot core.HotBridge) *Adapter {
 	home, _ := os.UserHomeDir()
-	appdata := os.Getenv("APPDATA")
+	var binNames, extraPaths []string
+	if runtime.GOOS == "windows" {
+		binNames = []string{"pi.cmd", "pi"}
+		if appdata := os.Getenv("APPDATA"); appdata != "" {
+			extraPaths = append(extraPaths, filepath.Join(appdata, "npm", "pi.cmd"))
+		}
+	} else {
+		binNames = []string{"pi"}
+		extraPaths = unixExtraBinPaths(home, "pi")
+	}
 	return New(Profile{
 		Kind:          core.AgentPI,
 		DisplayName:   "Pi",
-		BinaryNames:   []string{"pi.cmd", "pi"},
-		ExtraPaths:    []string{filepath.Join(appdata, "npm", "pi.cmd")},
+		BinaryNames:   binNames,
+		ExtraPaths:    extraPaths,
 		SessionsDir:   filepath.Join(home, ".pi", "agent", "sessions"),
 		ResumeFlag:    "--session",
 		ModelsMode:    "pi_table",
@@ -81,18 +91,50 @@ func NewPI(hot core.HotBridge) *Adapter {
 
 func NewOMP(hot core.HotBridge) *Adapter {
 	home, _ := os.UserHomeDir()
-	localAppData := os.Getenv("LOCALAPPDATA")
+	var binNames, extraPaths []string
+	if runtime.GOOS == "windows" {
+		binNames = []string{"omp.exe", "omp"}
+		if localAppData := os.Getenv("LOCALAPPDATA"); localAppData != "" {
+			extraPaths = append(extraPaths, filepath.Join(localAppData, "omp", "omp.exe"))
+		}
+	} else {
+		binNames = []string{"omp"}
+		var extra []string
+		if home != "" {
+			extra = append(extra, filepath.Join(home, ".omp", "bin", "omp"))
+		}
+		extraPaths = unixExtraBinPaths(home, "omp", extra...)
+	}
 	return New(Profile{
 		Kind:                core.AgentOMP,
 		DisplayName:         "Oh My Pi",
-		BinaryNames:         []string{"omp.exe", "omp"},
-		ExtraPaths:          []string{filepath.Join(localAppData, "omp", "omp.exe")},
+		BinaryNames:         binNames,
+		ExtraPaths:          extraPaths,
 		SessionsDir:         filepath.Join(home, ".omp", "agent", "sessions"),
 		ResumeFlag:          "--resume",
 		ModelsMode:          "omp_json",
 		ReadOnlyTools:       "read,grep,glob",
 		SupportsAutoApprove: true,
 	}, hot)
+}
+
+func unixExtraBinPaths(home, name string, extra ...string) []string {
+	out := make([]string, 0, len(extra)+8)
+	out = append(out, extra...)
+	if home != "" {
+		out = append(out,
+			filepath.Join(home, ".local", "bin", name),
+			filepath.Join(home, ".volta", "bin", name),
+			filepath.Join(home, ".bun", "bin", name),
+			filepath.Join(home, "Library", "pnpm", name),
+			filepath.Join(home, ".npm-global", "bin", name),
+		)
+	}
+	out = append(out,
+		filepath.Join("/opt/homebrew/bin", name),
+		filepath.Join("/usr/local/bin", name),
+	)
+	return out
 }
 
 func (a *Adapter) Kind() core.AgentKind { return a.profile.Kind }

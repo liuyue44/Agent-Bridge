@@ -533,14 +533,14 @@ func extractPluginZip(zipPath, pluginDir string) error {
 		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
 			return err
 		}
-		if err := extractSingleFile(f, target); err != nil {
+		if err := extractSingleFile(f, rel, target); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func extractSingleFile(f *zip.File, target string) error {
+func extractSingleFile(f *zip.File, rel, target string) error {
 	rc, err := f.Open()
 	if err != nil {
 		return err
@@ -568,9 +568,14 @@ func extractSingleFile(f *zip.File, target string) error {
 		_ = tmpFile.Close()
 		return fmt.Errorf("archive entry %s exceeds size limit", f.Name)
 	}
-	if mode := f.Mode(); mode != 0 {
-		_ = tmpFile.Chmod(mode)
+	perm := f.Mode().Perm()
+	if perm == 0 {
+		perm = 0o644
 	}
+	if isPluginBinaryPath(rel) {
+		perm |= 0o755
+	}
+	_ = tmpFile.Chmod(perm)
 	if err := tmpFile.Close(); err != nil {
 		return err
 	}
@@ -580,6 +585,19 @@ func extractSingleFile(f *zip.File, target string) error {
 	}
 	cleanup = false
 	return nil
+}
+
+func isPluginBinaryPath(rel string) bool {
+	slash := filepath.ToSlash(rel)
+	if !strings.HasPrefix(slash, "bin/") {
+		return false
+	}
+	switch strings.ToLower(filepath.Ext(slash)) {
+	case ".json", ".txt", ".md", ".svg":
+		return false
+	default:
+		return true
+	}
 }
 
 // replaceFileAtomic swaps tmpPath into target, falling back to a ".old" rename

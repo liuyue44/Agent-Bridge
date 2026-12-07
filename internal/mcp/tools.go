@@ -291,7 +291,7 @@ func RegisterBridgeTools(s *Server, hub *core.Hub, upd *updater.Manager) {
 				"output_dir":       map[string]any{"type": "string", "description": "Optional target directory to copy newly generated images into (defaults to <cwd>/generated_images when omitted)."},
 				"output_file":      map[string]any{"type": "string", "description": "Optional target file path for a single newly generated image."},
 				"worktree":         map[string]any{"type": "boolean"},
-				"memory_limit_mb":  map[string]any{"type": "integer", "description": "Optional per-session Windows Job Object memory cap in MB (0 uses global policy)."},
+				"memory_limit_mb":  map[string]any{"type": "integer", "description": "Optional per-session process-tree memory cap in MB (0 uses global policy)."},
 			},
 			"required": []string{"agent", "prompt"},
 		},

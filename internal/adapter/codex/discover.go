@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strconv"
 )
@@ -52,36 +53,96 @@ func ResolveBinary() (path string, version string, err error) {
 	}
 
 	if local := os.Getenv("LOCALAPPDATA"); local != "" {
-		root := filepath.Join(local, "OpenAI", "Codex")
-		entries, _ := os.ReadDir(root)
-		var best cliVersion
-		for _, entry := range entries {
-			v, ok := parseCLIVersion(entry.Name())
-			if !ok || (path != "" && !v.newerThan(best)) {
-				continue
-			}
-			candidate := filepath.Join(root, entry.Name(), "codex.exe")
-			if isFile(candidate) {
-				best, path = v, candidate
-			}
-		}
-		if path != "" {
-			return path, best.value, nil
+		if p, v := resolveVersionedCLI(filepath.Join(local, "OpenAI", "Codex"), "codex.exe"); p != "" {
+			return p, v, nil
 		}
 	}
 
-	for _, name := range []string{"codex", "codex.exe"} {
+	names := []string{"codex"}
+	if runtime.GOOS == "windows" {
+		names = []string{"codex", "codex.exe"}
+	}
+	for _, name := range names {
 		if path, err := exec.LookPath(name); err == nil {
 			v, _ := parseCLIVersion(filepath.Base(filepath.Dir(path)))
 			return path, v.value, nil
 		}
 	}
-	return "", "", errors.New("codex CLI not found in CODEX_CLI_PATH, LOCALAPPDATA, or PATH")
+
+	if runtime.GOOS == "darwin" {
+		if p, v := resolveDarwinCodex(); p != "" {
+			return p, v, nil
+		}
+	}
+
+	return "", "", errors.New("codex CLI not found in CODEX_CLI_PATH, standard install locations, or PATH")
+}
+
+func resolveVersionedCLI(root, binName string) (path string, version string) {
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return "", ""
+	}
+	var best cliVersion
+	for _, entry := range entries {
+		v, ok := parseCLIVersion(entry.Name())
+		if !ok || (path != "" && !v.newerThan(best)) {
+			continue
+		}
+		candidate := filepath.Join(root, entry.Name(), binName)
+		if isFile(candidate) {
+			best, path = v, candidate
+		}
+	}
+	return path, best.value
+}
+
+func resolveDarwinCodex() (string, string) {
+	home, _ := os.UserHomeDir()
+	if home != "" {
+		if p, v := resolveVersionedCLI(filepath.Join(home, "Library", "Application Support", "OpenAI", "Codex"), "codex"); p != "" {
+			return p, v
+		}
+	}
+
+	candidates := []string{
+		"/Applications/Codex.app/Contents/Resources/codex",
+		"/Applications/Codex.app/Contents/MacOS/codex",
+	}
+	if home != "" {
+		candidates = append(candidates,
+			filepath.Join(home, "Applications", "Codex.app", "Contents", "Resources", "codex"),
+			filepath.Join(home, "Applications", "Codex.app", "Contents", "MacOS", "codex"),
+		)
+	}
+	for _, c := range candidates {
+		if isExecutableFile(c) {
+			return c, ""
+		}
+	}
+	return "", ""
 }
 
 func isFile(path string) bool {
+	if path == "" {
+		return false
+	}
 	info, err := os.Stat(path)
 	return err == nil && info.Mode().IsRegular()
+}
+
+func isExecutableFile(path string) bool {
+	if path == "" {
+		return false
+	}
+	info, err := os.Stat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return false
+	}
+	if runtime.GOOS == "windows" {
+		return true
+	}
+	return info.Mode().Perm()&0o111 != 0
 }
 
 // CodexHome returns the directory containing Codex config and sessions.

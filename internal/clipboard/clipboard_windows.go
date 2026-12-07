@@ -23,11 +23,12 @@ var (
 	procEmptyClipboard   = user32.NewProc("EmptyClipboard")
 	procSetClipboardData = user32.NewProc("SetClipboardData")
 
-	kernel32         = syscall.NewLazyDLL("kernel32.dll")
-	procGlobalAlloc  = kernel32.NewProc("GlobalAlloc")
-	procGlobalFree   = kernel32.NewProc("GlobalFree")
-	procGlobalLock   = kernel32.NewProc("GlobalLock")
-	procGlobalUnlock = kernel32.NewProc("GlobalUnlock")
+	kernel32          = syscall.NewLazyDLL("kernel32.dll")
+	procGlobalAlloc   = kernel32.NewProc("GlobalAlloc")
+	procGlobalFree    = kernel32.NewProc("GlobalFree")
+	procGlobalLock    = kernel32.NewProc("GlobalLock")
+	procGlobalUnlock  = kernel32.NewProc("GlobalUnlock")
+	procRtlMoveMemory = kernel32.NewProc("RtlMoveMemory")
 )
 
 // WriteText writes UTF-8 text directly to the native Windows clipboard (CF_UNICODETEXT),
@@ -70,8 +71,7 @@ func WriteText(text string) error {
 		procGlobalFree.Call(hMem)
 		return fmt.Errorf("global lock: %w", err)
 	}
-	dst := unsafe.Slice((*uint16)(unsafe.Pointer(ptr)), len(u16))
-	copy(dst, u16)
+	procRtlMoveMemory.Call(ptr, uintptr(unsafe.Pointer(&u16[0])), nbytes)
 	procGlobalUnlock.Call(hMem)
 
 	if r, _, err := procSetClipboardData.Call(cfUnicodeText, hMem); r == 0 {

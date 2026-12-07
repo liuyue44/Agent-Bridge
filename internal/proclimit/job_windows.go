@@ -4,12 +4,16 @@ package proclimit
 
 import (
 	"fmt"
+	"os/exec"
 	"sync"
 	"syscall"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
+
+// ConfigureCmd is a no-op on Windows because processes are attached to a Job Object after start.
+func ConfigureCmd(_ *exec.Cmd) {}
 
 // Guard binds a single agent session's process tree to a Windows Job Object,
 // enforcing a per-session memory ceiling and ensuring clean tree termination.

@@ -1,25 +1,30 @@
 # Antigravity Agent Bridge
 
-**Antigravity Agent Bridge** 是面向 Antigravity 2.0 的原生 MCP App 插件，用于在 Antigravity 对话中统一调度本机 **Codex**、**OMP (Oh My Pi)** 与 **Pi** 外部编程代理，提供右侧实时协作看板、多会话并发、每会话进程树内存控制与零轮询异步唤醒回传。
+**Antigravity Agent Bridge** 是面向 Antigravity 2.0 的原生跨平台（**Windows & macOS**）MCP App 插件，用于在 Antigravity 对话中统一调度本机 **Codex**、**OMP (Oh My Pi)** 与 **Pi** 外部编程代理，提供右侧实时协作看板、多会话并发、每会话进程树内存控制与零轮询异步唤醒回传。
 
 ---
 
 ## 核心特性
 
-- **轻量单文件纯 Go 后端**：`CGO_ENABLED=0` 编译为单个静态 `agent-bridge.exe`（内嵌单文件前端，空闲工作集约 `8–16 MB`）。不监听任何本地 TCP 端口，全部通信通过 MCP `stdio` 与 Windows Named Pipe（`\\.\pipe\antigravity-agent-bridge`）完成。
+- **轻量单文件纯 Go 后端（Windows + macOS Apple Silicon / Intel）**：`CGO_ENABLED=0` 编译为单个静态二进制（`agent-bridge.exe` / `agent-bridge`，内嵌单文件前端，空闲内存约 `8–16 MB`）。不监听任何本地 TCP 端口，全部通信通过 MCP `stdio` 与本地 IPC（Windows Named Pipe `\\.\pipe\antigravity-agent-bridge` / macOS Unix Domain Socket）完成。
+- **macOS 原生环境无缝适配**：
+  - GUI 进程自动补全 `PATH`（快速探测 login shell `PATH` 并扫描 Homebrew、NVM、Volta、fnm、mise/asdf、Bun、pnpm、npm-global、`~/.local/bin` 与 `Codex.app`），解决从桌面启动 Antigravity 找不到 `nvm` / Homebrew 所装 `codex`、`omp`、`pi` 及 `node` 的问题；
+  - 原生调用 `/usr/bin/pbcopy`（强制 UTF-8 Locale）支持沙盒内一键复制；
+  - 基于独立进程组（`Setpgid`）与进程树 RSS 采样实现每会话内存监控、可选硬上限保护与中止/退出连根清理；
+  - 支持 GitHub Releases 面板内一键检查更新与 SHA256 校验原子热替换（自动匹配 `darwin-arm64` / `darwin-amd64` / `windows-amd64`）。
 - **Codex Desktop 双向可见 + 原生生图自动落盘**：
   - 托管会话基于官方 `codex app-server` JSON-RPC 协议，新建对话原生带有 `source="vscode"`，自动出现在 Codex 桌面版侧边栏；
   - 支持逐字流式输出、`summary: "auto"` 思考摘要与实时活动状态条、`.jsonl` / `.jsonl.zst` 历史聊天预览、归档会话自动 `unarchive` 续聊，以及 Codex 嵌套 L2 子代理（`thread_spawn`）按父会话折叠归组；
   - 支持传入参考图（`images`）调用 Codex 原生 `image_generation`，新增图片自动落盘到当前工作区 `<cwd>/generated_images/`（或指定的 `output_dir` / `output_file`）并在看板中一键复制路径。
 - **多子代理并发与每会话进程树内存控制**：
   - 同一 Agent 支持多个并行会话（以 `(agent, session_id)` 为主键，支持自定义 `alias`），支持在总览与会话头对**由本插件拉起的对话**执行单条/勾选批量删除（自动同步清理插件记录与底层会话文件，并严格保护外部原生对话防误删）；
-  - 每个受控子代理进程树绑定独立 Windows Job Object（`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` + 可选 `JOB_OBJECT_LIMIT_JOB_MEMORY`），实时统计整棵进程树内存与进程数，中止或关闭时连同孙子进程一并清理；
+  - 每个受控子代理进程树受平台级隔离控制（Windows Job Object / macOS 独立进程组），实时统计整棵进程树内存与进程数，中止或关闭时连同孙子进程一并清理；
   - `omp` / `pi` 受控 RPC 进程闲置 `2 分钟` 自动回收释放内存；面板支持软告警阈值（默认 `1536 MB`）与可选每会话硬上限。
-- **零轮询异步唤醒**：派发任务返回 `waitCommand`，通过 `agent-bridge.exe wait [--mode all|any] <task_id...>` 在 Named Pipe 上阻塞等待，任务结束立即唤醒主控继续后续步骤。
+- **零轮询异步唤醒**：派发任务返回 `waitCommand`，通过 `agent-bridge wait [--mode all|any] <task_id...>` 在 Named Pipe / Unix Socket 上阻塞等待，任务结束立即唤醒主控继续后续步骤。
 - **毫秒级首屏与高密度右侧看板**：
   - 启动后台异步预热健康状态、模型目录（5 分钟 TTL 缓存）与 Codex `(path, mtime, size)` 增量元数据缓存，避免打开面板阻塞；
   - 看板采用原生插件风格 Obsidian 控制台设计（适配深/浅宿主主题），支持插件式思考与工具调用轨迹时间轴（含命令/文件路径摘要）、VS Code 风格底部输入卡片、GFM Markdown 渲染、60ms 流式合帧、`React.memo` 历史气泡隔离与 60 块分页窗口；
-  - 全部复制按钮（会话 ID、回复、代码块、图片路径）通过 Go 原生 Win32 剪贴板 API 写入系统剪贴板，不受沙盒 iframe 限制。
+  - 全部复制按钮（会话 ID、回复、代码块、图片路径）通过 Go 原生剪贴板后端（Windows Win32 / macOS `pbcopy`）写入系统剪贴板，不受沙盒 iframe 限制。
 
 ---
 
@@ -27,18 +32,20 @@
 
 ```text
 .
-├── cmd/agent-bridge/        # CLI 入口（serve-mcp / wait / models / health / ext）
+├── cmd/agent-bridge/        # CLI 入口（serve-mcp / wait / models / health / ext / update）
 ├── internal/
 │   ├── adapter/
 │   │   ├── codex/           # Codex app-server 通道、exec 兜底、.jsonl/.zst 增量目录与生图归集
 │   │   └── pifamily/        # OMP / Pi RPC 进程池（2 分钟空闲回收）、模型发现与历史读取
-│   ├── clipboard/           # Windows 原生 Win32 剪贴板写入
+│   ├── clipboard/           # 原生剪贴板写入（Windows Win32 / macOS pbcopy）
 │   ├── core/                # Hub、Store（按会话分桶事件环）、HealthCache 与核心类型
+│   ├── envpath/             # macOS/Unix GUI 进程 PATH 自动补全（Homebrew / NVM / login shell）
 │   ├── extmgr/              # 可选 Pi / OMP TUI 热附着扩展管理
-│   ├── ipc/                 # Windows Named Pipe / Unix Socket 服务端与 wait 客户端
+│   ├── ipc/                 # Windows Named Pipe / Unix Domain Socket 服务端与 wait 客户端
 │   ├── mcp/                 # MCP JSON-RPC 服务器、模型工具与 App-only 内部工具
-│   ├── proclimit/           # Windows Job Object 每会话进程树内存监控与树级终止
-│   └── ui/                  # 内嵌单文件前端资源（go:embed dist/index.html）
+│   ├── proclimit/           # 每会话进程树内存监控与树级终止（Windows Job Object / Unix 进程组）
+│   ├── ui/                  # 内嵌单文件前端资源（go:embed dist/index.html）
+│   └── updater/             # GitHub Releases 自动检查与 SHA256 校验原子热更新
 ├── plugin/                  # Antigravity 插件清单、MCP 配置、内置规则与技能
 │   ├── plugin.json
 │   ├── mcp_config.json
@@ -46,7 +53,8 @@
 │   ├── rules/AGENTS.md
 │   └── skills/agent-bridge/SKILL.md
 ├── scripts/
-│   └── build-install.ps1    # 前端打包、Go 测试交叉编译与热安装脚本
+│   ├── build-install.ps1    # Windows 前端打包、Go 测试交叉编译与热安装脚本
+│   └── build-install.sh     # macOS 前端打包、Go 测试编译、打包与热安装脚本
 └── web/                     # TypeScript + React + Vite 单文件 MCP App 看板前端
 ```
 
@@ -67,7 +75,59 @@
 
 ### 看板内部工具（App-only，不占用模型上下文）
 
-`app_snapshot`、`app_wait_events`、`app_dispatch`、`app_control`（含 `copy` / `abort_all` / `set_policy` / `rename`）、`app_models`、`app_history`、`app_extensions`、`app_update`（后台 6 小时缓存静默检查 GitHub Releases 上游更新，支持看板内一键 SHA256 校验热替换自更新）。
+`app_snapshot`、`app_wait_events`、`app_dispatch`、`app_control`（含 `copy` / `delete` / `delete_batch` / `abort_all` / `set_policy` / `rename`）、`app_models`、`app_history`、`app_extensions`、`app_update`（后台 6 小时缓存静默检查 GitHub Releases 上游更新，支持看板内一键 SHA256 校验热替换自更新）。
+
+---
+
+## 快速安装（macOS）
+
+### 前置要求
+
+- **Antigravity 2.0**（macOS Apple Silicon `arm64` 或 Intel `amd64`）
+- 至少安装并登录以下任意一个本地代理 CLI：`codex`、`omp` 或 `pi`
+
+### 方式一：从 GitHub Releases 一键安装（推荐，无需 Go / Node.js）
+
+在 Terminal 中执行以下命令，将自动识别 Apple Silicon (`arm64`) 或 Intel (`amd64`)，下载最新 Release 并原子安装到 `~/.gemini/config/plugins/antigravity-agent-bridge`：
+
+```bash
+ARCH="$(uname -m)"
+case "$ARCH" in
+  arm64|aarch64) ARCH="arm64" ;;
+  x86_64) ARCH="amd64" ;;
+esac
+DEST="$HOME/.gemini/config/plugins/antigravity-agent-bridge"
+URL="$(curl -fsSL https://api.github.com/repos/liuyue44/Agent-Bridge/releases/latest | grep -oE "https://[^\"]+-darwin-${ARCH}\.zip" | head -n 1)"
+TMP="$(mktemp -t agent-bridge.XXXXXX.zip)"
+curl -fsSL "$URL" -o "$TMP"
+mkdir -p "$DEST/bin"
+# 先移除旧二进制（unlink 新 inode），避免覆盖运行中 Mach-O 触发 Apple Silicon 代码签名失效
+rm -f "$DEST/bin/agent-bridge"
+unzip -qo "$TMP" -d "$DEST"
+chmod +x "$DEST/bin/agent-bridge"
+xattr -dr com.apple.quarantine "$DEST" 2>/dev/null || true
+rm -f "$TMP"
+echo "Installed Antigravity Agent Bridge (darwin-${ARCH}) to $DEST"
+```
+
+也可以手动前往 [Releases](https://github.com/liuyue44/Agent-Bridge/releases) 下载对应架构的 `antigravity-agent-bridge-*-darwin-arm64.zip`（Apple Silicon）或 `antigravity-agent-bridge-*-darwin-amd64.zip`（Intel），解压到 `~/.gemini/config/plugins/antigravity-agent-bridge/` 并执行 `chmod +x ~/.gemini/config/plugins/antigravity-agent-bridge/bin/agent-bridge`。
+
+### 方式二：在 macOS 上从源码构建并安装
+
+额外需要 **Go 1.24+**；如需修改前端则需要 **Node.js 20+**（仓库已包含预编译的 `internal/ui/dist/index.html`，仅改 Go 时可加 `--skip-web`）：
+
+```bash
+git clone https://github.com/liuyue44/Agent-Bridge.git
+cd Agent-Bridge
+
+# 编译并热安装到 ~/.gemini/config/plugins/antigravity-agent-bridge
+bash ./scripts/build-install.sh --skip-web
+
+# 如需同时生成可分发的 macOS zip 包：
+bash ./scripts/build-install.sh --skip-web --package
+```
+
+安装完成后，在 Antigravity 的 **Plugins** 菜单启用或重新开关 **Antigravity Agent Bridge**，即可从侧边栏打开右侧协作面板。后续版本可直接在面板「设置」里点击**一键更新**。
 
 ---
 
@@ -136,26 +196,28 @@ pwsh -NoProfile -File .\scripts\build-install.ps1 -SkipInstall
 
 ## CLI 子命令速查
 
-```powershell
+> Windows 上二进制名为 `agent-bridge.exe`，macOS 上为 `agent-bridge`。
+
+```bash
 # 启动 MCP 服务器（由 Antigravity 按 plugin/mcp_config.json 自动拉起）
-agent-bridge.exe serve-mcp --data-dir "<plugin_data_dir>"
+agent-bridge serve-mcp --data-dir "<plugin_data_dir>"
 
 # 零轮询阻塞等待一个或多个异步任务完成（支持 --mode all|any，默认 --timeout 1800、--max-result-chars 12000）
-agent-bridge.exe wait --mode all <task_id_1> <task_id_2>
+agent-bridge wait --mode all <task_id_1> <task_id_2>
 
 # 查看当前版本 / 检查上游 GitHub Releases 更新 / 一键校验 SHA256 并热替换自更新
-agent-bridge.exe version
-agent-bridge.exe update --check
-agent-bridge.exe update
+agent-bridge version
+agent-bridge update --check
+agent-bridge update
 
 # 查看本机检测到的 Agent 版本与可用模型目录
-agent-bridge.exe health
-agent-bridge.exe models
+agent-bridge health
+agent-bridge models
 
 # 管理可选的 Pi / OMP 终端 TUI 热附着扩展（也可在面板「设置」中一键安装）
-agent-bridge.exe ext status
-agent-bridge.exe ext install pi
-agent-bridge.exe ext install omp
+agent-bridge ext status
+agent-bridge ext install pi
+agent-bridge ext install omp
 ```
 
 ---

@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -232,9 +233,14 @@ func resolveBinary(names, extraPaths []string) (string, error) {
 		if p == "" {
 			continue
 		}
-		if info, err := os.Stat(p); err == nil && !info.IsDir() {
-			return p, nil
+		info, err := os.Stat(p)
+		if err != nil || info.IsDir() {
+			continue
 		}
+		if runtime.GOOS != "windows" && info.Mode().Perm()&0o111 == 0 {
+			continue
+		}
+		return p, nil
 	}
 	return "", fs.ErrNotExist
 }

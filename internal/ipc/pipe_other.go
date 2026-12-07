@@ -5,6 +5,7 @@ package ipc
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
@@ -12,11 +13,17 @@ import (
 	"time"
 )
 
+const maxUnixSocketPathBytes = 100 // macOS sockaddr_un.sun_path limit is 104 bytes
+
 func DefaultEndpoint() string {
 	if addr := os.Getenv("AGENT_BRIDGE_PIPE"); addr != "" {
 		return addr
 	}
-	return filepath.Join(os.TempDir(), "antigravity-agent-bridge.sock")
+	candidate := filepath.Join(os.TempDir(), "antigravity-agent-bridge.sock")
+	if len(candidate) >= maxUnixSocketPathBytes {
+		return fmt.Sprintf("/tmp/antigravity-agent-bridge-%d.sock", os.Getuid())
+	}
+	return candidate
 }
 
 func listenPipe(addr string) (net.Listener, error) {

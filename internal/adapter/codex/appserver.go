@@ -54,6 +54,7 @@ func (a *Adapter) dispatchManagedAppServer(ctx context.Context, bin string, req 
 	defer a.untrack(trackKey, cancel)
 
 	cmd := exec.CommandContext(runCtx, bin, "app-server")
+	proclimit.ConfigureCmd(cmd)
 	if effectiveCwd != "" {
 		cmd.Dir = effectiveCwd
 	}
@@ -162,7 +163,7 @@ func (a *Adapter) dispatchManagedAppServer(ctx context.Context, bin string, req 
 		"clientInfo": map[string]any{
 			"name":    "codex_vscode",
 			"title":   "Antigravity Agent Bridge",
-			"version": "0.2.1",
+			"version": "0.3.0",
 		},
 	}); err != nil {
 		_ = stdin.Close()

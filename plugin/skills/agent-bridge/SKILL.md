@@ -5,7 +5,7 @@ description: 通过 Antigravity Agent Bridge 统一调度本机 Codex、OMP 与 
 
 # Antigravity Agent Bridge 协作指南
 
-本插件由单文件 Go 二进制驱动，提供 MCP App（右侧实时看板 + 调度工具）、Windows Named Pipe 异步等待回传、每会话 Windows Job Object 进程树内存控制，以及 Codex 原生 `app-server` 通道（新建对话默认在 Codex 桌面版可见）。
+本插件由单文件 Go 二进制驱动（支持 Windows 与 macOS），提供 MCP App（右侧实时看板 + 调度工具）、Windows Named Pipe / Unix Socket 异步等待回传、每会话进程树内存控制（Windows Job Object / macOS 进程组），以及 Codex 原生 `app-server` 通道（新建对话默认在 Codex 桌面版可见）。
 
 ## 标准协作流程
 
@@ -22,11 +22,11 @@ description: 通过 Antigravity Agent Bridge 统一调度本机 Codex、OMP 与 
      - `alias`：同 Agent 多并发时指定可读别名（如 `codex-api`、`omp-test`）
      - `session_id` + `resume: true`：在已有会话上续聊（Codex 归档会话会自动尝试 `unarchive`）
      - `session_id` + `attach_hot: true`：热附着已打开的 Codex Desktop/TUI 或已装热扩展的 `pi` / `omp` TUI
-     - `memory_limit_mb`：可选，为单个高内存子代理进程树设置 Windows Job Object 硬上限（MB；0 表示沿用全局策略）
+     - `memory_limit_mb`：可选，为单个高内存子代理进程树设置内存硬上限（MB；0 表示沿用全局策略）
    - 需要打开或切换聚焦右侧 **Agent Bridge** 面板时，紧接着调用 `agent_open_board(session_key)`（`agent_dispatch` 本身不重复声明 UI 入口，避免菜单重项）。
 3. **Codex 原生生图与参考图改图**：
    - 使用 `agent_dispatch(agent="codex", sandbox="read-only", cwd="<当前工作区>", ...)`：
-     - 传参考图：使用 `images: ["C:/path/to/ref1.png", ...]`
+     - 传参考图：使用 `images: ["/path/to/ref1.png", ...]`（或 Windows 路径）
      - 指定落盘位置：可选传 `output_file`（单图直出目标文件）或 `output_dir`（批量归集目录）；**未指定时后端自动将本轮新增图片复制到 `<cwd>/generated_images/`**，并在任务结果的 `generated_images` 字段与右侧看板中返回最终路径
      - 提示词写清：明确要求调用原生图像生成工具直接出图（不用 matplotlib/ASCII 代替）、构图比例、风格配色、必须出现的精确文字及禁止元素
    - 任务完成后**必须调用 `read_file` 目视验收**返回的 `generated_images`；需微调时直接复用同一 `session_id` + `resume: true` 多轮改图。
@@ -38,7 +38,7 @@ description: 通过 Antigravity Agent Bridge 统一调度本机 Codex、OMP 与 
    - **任务分流**：1–2 步可完成的轻量读改由主控直接处理；多文件修改、长程编译调试、批量代码审查与原生生图再派发外部 Agent，以最大化节省主控额度。
    - **单次合并等待 + 立即停工**：将 `agent_dispatch` 返回的 `waitCommand` 通过 `run_command` 放入后台（`WaitMsBeforeAsync: 500`，重任务 `NotificationTimeoutSeconds: 1800`）后**立即结束本轮、不再调用工具**，让外层主控彻底挂起（0 Token 消耗），等待后台任务退出自动唤醒：
      - 单个任务：直接执行返回的 `waitCommand`（默认 `--timeout 1800`、`--max-result-chars 12000`，默认省略重复的 `prompt` 回显；需要看完整截断结果时再调用 `agent_get_task(task_id)`）
-     - 多个并发任务：合并为单条 `<agent-bridge.exe 绝对路径> wait --mode all <id1> <id2>`（或 `--mode any`），避免每个子任务单独唤醒主控一次
+     - 多个并发任务：复用 `waitCommand` 中的二进制路径合并为单条 `"<agent-bridge 绝对路径>" wait --mode all <id1> <id2>`（或 `--mode any`），避免每个子任务单独唤醒主控一次
    - 严禁循环调 `agent_get_task` 或 `sleep` 轮询；看板已打开且无需切换焦点时不必重复调用 `agent_open_board`。
    - 放养后台任务无需等待，用户可在右侧看板实时观察并在「总览」里批量管理或点击「回传」。
 6. **过程控制**：

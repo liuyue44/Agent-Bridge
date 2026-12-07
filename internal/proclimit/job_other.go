@@ -1,6 +1,8 @@
-//go:build !windows
+//go:build !windows && !unix
 
 package proclimit
+
+import "os/exec"
 
 type Guard struct {
 	limitMB int
@@ -13,6 +15,7 @@ type Stats struct {
 	ActiveProcs  int     `json:"activeProcs"`
 }
 
+func ConfigureCmd(_ *exec.Cmd)             {}
 func NewGuard(limitMB int) (*Guard, error) { return &Guard{limitMB: limitMB}, nil }
 func (g *Guard) Attach(_ int) error        { return nil }
 func (g *Guard) Stats() Stats              { return Stats{LimitMB: g.limitMB} }

@@ -40,7 +40,7 @@ func MakeSessionKey(agent AgentKind, sessionID string) SessionKey {
 
 type ResourcePolicy struct {
 	SoftWarnMB  int `json:"softWarnMb"`  // UI highlight threshold per session process tree (default 1536)
-	HardLimitMB int `json:"hardLimitMb"` // optional Windows Job Object commit limit (0 = monitor & tree-kill only)
+	HardLimitMB int `json:"hardLimitMb"` // optional per-session process-tree memory cap (0 = monitor & tree-kill only)
 }
 
 type SubagentInfo struct {

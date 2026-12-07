@@ -59,6 +59,7 @@ type turnOutcome struct {
 
 func startRPCSession(ctx context.Context, bin string, args []string, cwd, knownSessionID string, memLimitMB int) (*rpcSession, error) {
 	cmd := exec.Command(bin, args...)
+	proclimit.ConfigureCmd(cmd)
 	if cwd != "" {
 		cmd.Dir = cwd
 	}

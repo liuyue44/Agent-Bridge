@@ -12,6 +12,11 @@ import {
 } from "@tabler/icons-react";
 import type { AgentKind, ModelInfo } from "../types";
 
+const IS_MAC =
+  typeof navigator !== "undefined" &&
+  /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent);
+const SEND_SHORTCUT = IS_MAC ? "⌘+Enter" : "Ctrl+Enter";
+
 export type SandboxMode = "read-only" | "workspace-write";
 export type DeliverMode = "" | "steer" | "followUp";
 
@@ -402,7 +407,7 @@ export function Composer({
               className={`composer-action-btn send ${canSend ? "ready" : ""}`}
               disabled={!canSend}
               aria-label="发送指令"
-              title="发送指令 (Ctrl+Enter)"
+              title={`发送指令 (${SEND_SHORTCUT})`}
               onClick={onSend}
             >
               <IconArrowUp size={16} stroke={2.3} />
@@ -542,7 +547,7 @@ export function Composer({
           )}
         </div>
 
-        <span className="composer-hint">Ctrl+Enter 发送</span>
+        <span className="composer-hint">{SEND_SHORTCUT} 发送</span>
       </div>
     </div>
   );

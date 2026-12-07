@@ -59,6 +59,10 @@ type StreamBlock =
 // Keep the block key stable when later deltas advance the sequence.
 type StreamEvent = BridgeEvent & { firstSeq?: number };
 
+const IS_MAC =
+  typeof navigator !== "undefined" &&
+  /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent);
+
 const DEFAULT_EFFORTS: Record<AgentKind, string[]> = {
   codex: ["low", "medium", "high", "xhigh", "max", "ultra"],
   omp: ["off", "minimal", "low", "medium", "high", "xhigh", "max", "auto"],
@@ -692,7 +696,7 @@ export function AppView() {
   }, []);
 
   useEffect(() => {
-    const app = new App({ name: "Antigravity Agent Bridge", version: "0.2.2" }, {});
+    const app = new App({ name: "Antigravity Agent Bridge", version: "0.3.0" }, {});
     appRef.current = app;
     receivedSnapshotRef.current = false;
     let alive = true;
@@ -1873,7 +1877,7 @@ export function AppView() {
                     <label>工作目录 (可选)</label>
                     <input
                       className="input"
-                      placeholder="如 E:\my-project"
+                      placeholder={IS_MAC ? "如 /Users/you/my-project" : "如 E:\\my-project"}
                       value={newCwd}
                       onChange={(e) => setNewCwd(e.target.value)}
                     />
@@ -1947,7 +1951,7 @@ export function AppView() {
                               : "completed"
                         }`}
                       />
-                      <strong>v{updateInfo?.currentVersion || "0.2.2"}</strong>
+                      <strong>v{updateInfo?.currentVersion || "0.3.0"}</strong>
                       {updateInfo?.restartRequired && updateInfo.appliedVersion ? (
                         <span className="mono-metric" style={{ color: "var(--ok, #34d399)" }}>
                           已安装 v{updateInfo.appliedVersion}（请开关插件重载）
@@ -2026,7 +2030,7 @@ export function AppView() {
                     </select>
                   </div>
                   <div className="field" style={{ flex: 1 }}>
-                    <label>Job Object 内核硬上限</label>
+                    <label>单会话进程树内存硬上限</label>
                     <select
                       className="select"
                       value={policy.hardLimitMb}

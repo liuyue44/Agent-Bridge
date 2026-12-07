@@ -17,6 +17,7 @@ import (
 	"github.com/antigravity/agent-bridge/internal/adapter/codex"
 	"github.com/antigravity/agent-bridge/internal/adapter/pifamily"
 	"github.com/antigravity/agent-bridge/internal/core"
+	"github.com/antigravity/agent-bridge/internal/envpath"
 	"github.com/antigravity/agent-bridge/internal/extmgr"
 	"github.com/antigravity/agent-bridge/internal/ipc"
 	"github.com/antigravity/agent-bridge/internal/mcp"
@@ -24,7 +25,7 @@ import (
 	"github.com/antigravity/agent-bridge/internal/updater"
 )
 
-const version = "0.2.2"
+const version = "0.3.0"
 
 func main() {
 	args := os.Args[1:]
@@ -51,6 +52,7 @@ func main() {
 }
 
 func runServeMCP(args []string) (code int) {
+	envpath.Ensure()
 	// Keep the long-lived MCP bridge bounded without triggering aggressive GC on burst output.
 	debug.SetGCPercent(75)
 	if mb, err := strconv.ParseUint(os.Getenv("AGENT_BRIDGE_MEM_LIMIT_MB"), 10, 43); err == nil && mb > 0 {
@@ -253,6 +255,7 @@ func runExt(args []string) int {
 }
 
 func runModels(args []string) int {
+	envpath.Ensure()
 	reg := core.NewRegistry()
 	reg.Register(codex.New())
 	reg.Register(pifamily.NewOMP(nil))
@@ -272,6 +275,7 @@ func runModels(args []string) int {
 }
 
 func runHealth() int {
+	envpath.Ensure()
 	reg := core.NewRegistry()
 	reg.Register(codex.New())
 	reg.Register(pifamily.NewOMP(nil))

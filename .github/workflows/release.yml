@@ -34,35 +34,57 @@ jobs:
         with:
           go-version-file: go.mod
 
-      - name: Run Go tests (with race detector)
-        run: go test -race ./...
-
-      - name: Build Windows binary & package plugin
-        env:
-          CGO_ENABLED: '0'
-          GOOS: windows
-          GOARCH: amd64
+      - name: Run Go tests (with race detector) & cross-platform vet
         run: |
+          go test -race ./...
+          GOOS=windows GOARCH=amd64 go vet ./...
+          GOOS=darwin GOARCH=arm64 go vet ./...
+          GOOS=darwin GOARCH=amd64 go vet ./...
+
+      - name: Build Windows & macOS binaries and package plugins
+        run: |
+          set -euo pipefail
           TAG="${GITHUB_REF_NAME}"
           if [[ "${GITHUB_REF}" != refs/tags/* ]]; then
             TAG="dev-${GITHUB_SHA::7}"
           fi
-          STAGE="dist/stage"
           OUT="dist/release"
-          mkdir -p "${STAGE}/bin" "${OUT}"
+          mkdir -p "${OUT}"
+          rm -f "${OUT}/SHA256SUMS.txt"
 
-          go build -trimpath -ldflags "-s -w" -o "${STAGE}/bin/agent-bridge.exe" ./cmd/agent-bridge
-          cp -r plugin/* "${STAGE}/"
+          package_target() {
+            local goos="$1"
+            local goarch="$2"
+            local bin_name="$3"
+            local stage="dist/stage-${goos}-${goarch}"
+            rm -rf "${stage}"
+            mkdir -p "${stage}/bin"
 
-          ZIP_NAME="antigravity-agent-bridge-${TAG}-windows-amd64.zip"
-          (cd "${STAGE}" && zip -r "../../${OUT}/${ZIP_NAME}" .)
-          (cd "${OUT}" && sha256sum "${ZIP_NAME}" > SHA256SUMS.txt)
+            CGO_ENABLED=0 GOOS="${goos}" GOARCH="${goarch}" \
+              go build -trimpath -ldflags "-s -w" -o "${stage}/bin/${bin_name}" ./cmd/agent-bridge
+            chmod 0755 "${stage}/bin/${bin_name}"
+            cp -R plugin/. "${stage}/"
+
+            if [[ "${goos}" != "windows" ]]; then
+              sed 's#"bin/agent-bridge\.exe"#"bin/agent-bridge"#g' \
+                plugin/mcp_config.json > "${stage}/mcp_config.json"
+            fi
+
+            local zip_name="antigravity-agent-bridge-${TAG}-${goos}-${goarch}.zip"
+            (cd "${stage}" && zip -r "../../${OUT}/${zip_name}" .)
+            (cd "${OUT}" && sha256sum "${zip_name}" >> SHA256SUMS.txt)
+          }
+
+          package_target windows amd64 agent-bridge.exe
+          package_target darwin arm64 agent-bridge
+          package_target darwin amd64 agent-bridge
+
           cat "${OUT}/SHA256SUMS.txt"
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: agent-bridge-windows-amd64
+          name: agent-bridge-release-bundles
           path: dist/release/*
 
       - name: Publish GitHub Release
