@@ -2367,6 +2367,32 @@ textarea:focus-visible {
   border: 1px solid var(--bd-2);
 }
 
+.update-notes {
+  padding: 7px 10px;
+  border-radius: 8px;
+  background: var(--bg-1);
+  border: 1px solid var(--bd-2);
+  font-size: 12px;
+  color: var(--fg-2);
+}
+
+.update-notes summary {
+  cursor: pointer;
+  font-weight: 500;
+  color: var(--fg-1);
+  user-select: none;
+}
+
+.update-notes-body {
+  margin-top: 7px;
+  padding-top: 7px;
+  border-top: 1px solid var(--bd-2);
+  max-height: 180px;
+  overflow-y: auto;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
 .onboarding-card {
   max-width: 472px;
   gap: 10px;

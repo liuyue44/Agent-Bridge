@@ -167,7 +167,7 @@ func (a *Adapter) dispatchManagedAppServer(ctx context.Context, bin string, req 
 		"clientInfo": map[string]any{
 			"name":    "codex_vscode",
 			"title":   "Antigravity Agent Bridge",
-			"version": "0.3.3",
+			"version": "0.3.4",
 		},
 	}); err != nil {
 		_ = stdin.Close()
@@ -297,6 +297,7 @@ func (a *Adapter) dispatchManagedAppServer(ctx context.Context, bin string, req 
 	var deltaBuf strings.Builder
 	var streamErr error
 	var itemImgPaths []string
+	turnCompleted := false
 
 	for scanner.Scan() {
 		line := bytes.TrimSpace(scanner.Bytes())
@@ -313,6 +314,7 @@ func (a *Adapter) dispatchManagedAppServer(ctx context.Context, bin string, req 
 		}
 		done := handleAppServerNotification(msg.Method, msg.Params, sessID, targetTurnID, emit, &deltaBuf, &lastMsg, &itemImgPaths, &streamErr)
 		if done {
+			turnCompleted = true
 			break
 		}
 	}
@@ -329,18 +331,21 @@ func (a *Adapter) dispatchManagedAppServer(ctx context.Context, bin string, req 
 		emit(core.Event{Kind: core.EventSessionUpdate, SessionID: sessID, Images: collected})
 	}
 
+	if runCtx.Err() != nil {
+		return sessID, lastMsg, runCtx.Err()
+	}
 	if streamErr != nil {
 		return sessID, lastMsg, streamErr
 	}
-	if waitErr != nil && runCtx.Err() != nil {
-		return sessID, lastMsg, runCtx.Err()
-	}
-	if waitErr != nil && lastMsg == "" {
+	if waitErr != nil && (!turnCompleted || lastMsg == "") {
 		errTxt := strings.TrimSpace(stderr.String())
 		if errTxt == "" {
 			errTxt = waitErr.Error()
 		}
 		return sessID, lastMsg, errors.New(errTxt)
+	}
+	if !turnCompleted && lastMsg == "" {
+		return sessID, lastMsg, errors.New("codex app-server exited before turn completed")
 	}
 	return sessID, lastMsg, nil
 }

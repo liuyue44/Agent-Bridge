@@ -46,7 +46,7 @@ func (v cliVersion) newerThan(other cliVersion) bool {
 // ResolveBinary finds Codex without starting it. Version is inferred from a
 // versioned install directory when available.
 func ResolveBinary() (path string, version string, err error) {
-	if override := os.Getenv("CODEX_CLI_PATH"); isFile(override) {
+	if override := expandTilde(os.Getenv("CODEX_CLI_PATH")); isFile(override) {
 		path, err = filepath.Abs(override)
 		v, _ := parseCLIVersion(filepath.Base(filepath.Dir(path)))
 		return path, v.value, err
@@ -147,7 +147,7 @@ func isExecutableFile(path string) bool {
 
 // CodexHome returns the directory containing Codex config and sessions.
 func CodexHome() string {
-	if home := os.Getenv("CODEX_HOME"); home != "" {
+	if home := expandTilde(os.Getenv("CODEX_HOME")); home != "" {
 		return home
 	}
 	home, _ := os.UserHomeDir()

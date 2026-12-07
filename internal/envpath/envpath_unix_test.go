@@ -73,3 +73,18 @@ func TestEnvWithPrependDir(t *testing.T) {
 		t.Fatalf("expected nil when dir is already first, got %v", unchanged)
 	}
 }
+
+func TestBuildShellProbeArgs(t *testing.T) {
+	sh, args := buildShellProbeArgs("/opt/homebrew/bin/fish")
+	if sh != "/opt/homebrew/bin/fish" || len(args) != 2 || args[0] != "-lc" || args[1] == "" {
+		t.Fatalf("unexpected fish probe args: sh=%q args=%v", sh, args)
+	}
+	sh2, _ := buildShellProbeArgs("/opt/homebrew/bin/nu")
+	if sh2 != "/bin/zsh" {
+		t.Fatalf("expected non-POSIX shell to fall back to /bin/zsh, got %q", sh2)
+	}
+	sh3, _ := buildShellProbeArgs("/bin/zsh")
+	if sh3 != "/bin/zsh" {
+		t.Fatalf("expected /bin/zsh, got %q", sh3)
+	}
+}

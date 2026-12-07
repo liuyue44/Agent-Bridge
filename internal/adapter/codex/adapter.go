@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 
@@ -54,6 +55,7 @@ func probeHealth(ctx context.Context) (string, string, error) {
 	}
 	if ver == "" {
 		cmd := exec.CommandContext(ctx, bin, "--version")
+		proclimit.ConfigureCmd(cmd)
 		if env := envpath.EnvWithPrependDir(bin); env != nil {
 			cmd.Env = env
 		}
@@ -78,6 +80,7 @@ func (a *Adapter) Dispatch(ctx context.Context, req core.DispatchRequest, emit c
 		sid, text, execErr := a.dispatchManagedExec(ctx, bin, req, emit)
 		if execErr != nil && req.SessionID != "" && strings.Contains(execErr.Error(), "is archived") {
 			unarchCmd := exec.CommandContext(ctx, bin, "unarchive", req.SessionID)
+			proclimit.ConfigureCmd(unarchCmd)
 			if env := envpath.EnvWithPrependDir(bin); env != nil {
 				unarchCmd.Env = env
 			}
@@ -115,6 +118,7 @@ func (a *Adapter) dispatchHotQueue(ctx context.Context, bin string, req core.Dis
 
 	var stderr bytes.Buffer
 	cmd := exec.CommandContext(ctx, bin, args...)
+	proclimit.ConfigureCmd(cmd)
 	if env := envpath.EnvWithPrependDir(bin); env != nil {
 		cmd.Env = env
 	}
@@ -341,11 +345,13 @@ func (a *Adapter) Control(_ context.Context, sessionID string, act core.ControlA
 		cancel := a.active[sessionID]
 		guard := a.guards[sessionID]
 		a.mu.Unlock()
-		if guard != nil {
-			_ = guard.Close()
-		}
+		// Cancel context BEFORE terminating the process tree so dispatch loops observe
+		// runCtx.Err() == context.Canceled instead of mistaking EOF for normal completion.
 		if cancel != nil {
 			cancel()
+		}
+		if guard != nil {
+			_ = guard.Close()
 		}
 		return nil
 	}
@@ -416,6 +422,7 @@ func (a *Adapter) DeleteSession(ctx context.Context, sessionID string, sessionFi
 	}
 	var out bytes.Buffer
 	cmd := exec.CommandContext(ctx, bin, "delete", "--force", sessionID)
+	proclimit.ConfigureCmd(cmd)
 	if env := envpath.EnvWithPrependDir(bin); env != nil {
 		cmd.Env = env
 	}
@@ -427,6 +434,16 @@ func (a *Adapter) DeleteSession(ctx context.Context, sessionID string, sessionFi
 		if strings.Contains(lower, "not found") || strings.Contains(lower, "no session") || strings.Contains(lower, "does not exist") {
 			return nil
 		}
+		// Older Codex CLI builds may not have the `delete` subcommand; safely remove
+		// the verified plugin-created rollout file inside $CODEX_HOME/sessions as fallback.
+		if path != "" && (strings.Contains(lower, "unrecognized subcommand") || strings.Contains(lower, "unknown command")) {
+			if removeErr := removePluginRolloutFile(path); removeErr == nil {
+				a.rollouts.mu.Lock()
+				delete(a.rollouts.entries, path)
+				a.rollouts.mu.Unlock()
+				return nil
+			}
+		}
 		if msg == "" {
 			msg = err.Error()
 		}
@@ -436,6 +453,19 @@ func (a *Adapter) DeleteSession(ctx context.Context, sessionID string, sessionFi
 		a.rollouts.mu.Lock()
 		delete(a.rollouts.entries, path)
 		a.rollouts.mu.Unlock()
+	}
+	return nil
+}
+
+func removePluginRolloutFile(path string) error {
+	sessionsRoot := filepath.Clean(filepath.Join(CodexHome(), "sessions"))
+	cleanTarget := filepath.Clean(path)
+	rel, err := filepath.Rel(sessionsRoot, cleanTarget)
+	if err != nil || rel == "." || strings.HasPrefix(rel, "..") || !isRolloutFileName(filepath.Base(cleanTarget)) {
+		return fmt.Errorf("refusing to remove rollout outside codex sessions dir")
+	}
+	if err := os.Remove(cleanTarget); err != nil && !os.IsNotExist(err) {
+		return err
 	}
 	return nil
 }

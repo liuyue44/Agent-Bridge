@@ -277,6 +277,7 @@ agent-bridge ext install omp
 
 ---
 
-## 许可证
+## 更新日志与许可证
 
-[MIT](./LICENSE)
+- 完整版本变更记录见 [CHANGELOG.md](./CHANGELOG.md)（也可在右侧看板「设置 → 插件版本与上游更新」直接查看）
+- 开源协议：[MIT](./LICENSE)

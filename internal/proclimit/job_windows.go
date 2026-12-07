@@ -12,8 +12,17 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// ConfigureCmd is a no-op on Windows because processes are attached to a Job Object after start.
-func ConfigureCmd(_ *exec.Cmd) {}
+// ConfigureCmd hides console windows for background CLI subprocesses on Windows
+// (preventing cmd.exe flash windows when running pi.cmd / codex / omp from a GUI host).
+func ConfigureCmd(cmd *exec.Cmd) {
+	if cmd == nil {
+		return
+	}
+	if cmd.SysProcAttr == nil {
+		cmd.SysProcAttr = &syscall.SysProcAttr{}
+	}
+	cmd.SysProcAttr.HideWindow = true
+}
 
 // Guard binds a single agent session's process tree to a Windows Job Object,
 // enforcing a per-session memory ceiling and ensuring clean tree termination.
@@ -102,7 +111,7 @@ type processMemoryCounters struct {
 type jobProcessIDList struct {
 	NumberOfAssignedProcesses uint32
 	NumberOfProcessIdsInList  uint32
-	ProcessIdList             [64]uintptr
+	ProcessIdList             [256]uintptr
 }
 
 func (g *Guard) Stats() Stats {
@@ -130,14 +139,14 @@ func (g *Guard) Stats() Stats {
 	}
 
 	var pids jobProcessIDList
-	r2, _, _ := procQueryJobObject.Call(
+	r2, _, err2 := procQueryJobObject.Call(
 		uintptr(g.job),
 		uintptr(jobObjectBasicProcessIDList),
 		uintptr(unsafe.Pointer(&pids)),
 		unsafe.Sizeof(pids),
 		uintptr(unsafe.Pointer(&retLen)),
 	)
-	if r2 != 0 {
+	if r2 != 0 || err2 == windows.ERROR_MORE_DATA {
 		st.ActiveProcs = int(pids.NumberOfAssignedProcesses)
 		var totalWS uint64
 		count := min(int(pids.NumberOfProcessIdsInList), len(pids.ProcessIdList))

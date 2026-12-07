@@ -293,7 +293,7 @@ func queryAppServerModels(ctx context.Context, cfg codexConfig) ([]core.ModelInf
 	}()
 
 	requests := []string{
-		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"codex_vscode","title":"Antigravity Agent Bridge","version":"0.3.3"}}}`,
+		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"codex_vscode","title":"Antigravity Agent Bridge","version":"0.3.4"}}}`,
 		`{"jsonrpc":"2.0","method":"initialized"}`,
 		`{"jsonrpc":"2.0","id":2,"method":"model/list","params":{}}`,
 	}

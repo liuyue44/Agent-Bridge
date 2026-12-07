@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -258,7 +259,7 @@ func (h *Hub) runTask(ctx context.Context, cancel context.CancelFunc, ad Adapter
 	task.GeneratedImages = genImages
 
 	switch {
-	case err != nil && ctx.Err() == context.Canceled:
+	case err != nil && (ctx.Err() == context.Canceled || errors.Is(err, context.Canceled)):
 		task.Status = TaskAborted
 		task.Error = "aborted"
 		task.Result = finalText
@@ -391,6 +392,19 @@ func (h *Hub) ControlSession(ctx context.Context, agent AgentKind, sessionID str
 	ad, err := h.Registry.Get(agent)
 	if err != nil {
 		return err
+	}
+	if act.Action == "abort" && sessionID != "" {
+		key := MakeSessionKey(agent, sessionID)
+		for _, t := range h.Store.ListTasks(0) {
+			if t.SessionKey == key && !isTerminal(t.Status) {
+				h.mu.Lock()
+				cancel := h.cancelTasks[t.ID]
+				h.mu.Unlock()
+				if cancel != nil {
+					cancel()
+				}
+			}
+		}
 	}
 	if err := ad.Control(ctx, sessionID, act); err != nil {
 		return err

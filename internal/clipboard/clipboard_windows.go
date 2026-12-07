@@ -72,6 +72,7 @@ func WriteText(text string) error {
 		return fmt.Errorf("global lock: %w", err)
 	}
 	procRtlMoveMemory.Call(ptr, uintptr(unsafe.Pointer(&u16[0])), nbytes)
+	runtime.KeepAlive(u16)
 	procGlobalUnlock.Call(hMem)
 
 	if r, _, err := procSetClipboardData.Call(cfUnicodeText, hMem); r == 0 {

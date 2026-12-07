@@ -17,6 +17,7 @@ import (
 
 	"github.com/antigravity/agent-bridge/internal/core"
 	"github.com/antigravity/agent-bridge/internal/envpath"
+	"github.com/antigravity/agent-bridge/internal/proclimit"
 )
 
 var multiSpaceRe = regexp.MustCompile(`\s{2,}`)
@@ -248,6 +249,7 @@ func resolveBinary(names, extraPaths []string) (string, error) {
 
 func runQuickCmd(ctx context.Context, bin string, args ...string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, bin, args...)
+	proclimit.ConfigureCmd(cmd)
 	if env := envpath.EnvWithPrependDir(bin); env != nil {
 		cmd.Env = env
 	}

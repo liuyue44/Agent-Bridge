@@ -708,7 +708,7 @@ export function AppView() {
   }, []);
 
   useEffect(() => {
-    const app = new App({ name: "Antigravity Agent Bridge", version: "0.3.3" }, {});
+    const app = new App({ name: "Antigravity Agent Bridge", version: "0.3.4" }, {});
     appRef.current = app;
     receivedSnapshotRef.current = false;
     let alive = true;
@@ -1977,7 +1977,7 @@ export function AppView() {
                               : "completed"
                         }`}
                       />
-                      <strong>v{updateInfo?.currentVersion || "0.3.3"}</strong>
+                      <strong>v{updateInfo?.currentVersion || "0.3.4"}</strong>
                       {updateInfo?.restartRequired && updateInfo.appliedVersion ? (
                         <span className="mono-metric" style={{ color: "var(--ok, #34d399)" }}>
                           已安装 v{updateInfo.appliedVersion}（请开关插件重载）
@@ -2034,6 +2034,20 @@ export function AppView() {
                     )}
                   </div>
                 </div>
+                {updateInfo?.notes && (
+                  <details className="update-notes" open={Boolean(updateInfo.hasUpdate)}>
+                    <summary>
+                      <span>v{updateInfo.latestVersion || updateInfo.currentVersion} 更新日志</span>
+                    </summary>
+                    <div className="update-notes-body">
+                      <MarkdownView
+                        text={updateInfo.notes}
+                        onOpenLink={handleOpenLink}
+                        onCopyText={copyText}
+                      />
+                    </div>
+                  </details>
+                )}
 
                 <div className="sess-group-title" style={{ paddingLeft: 0 }}>
                   单 Agent 会话进程树内存策略（含嵌套子代理）

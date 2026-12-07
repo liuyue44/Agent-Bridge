@@ -92,11 +92,32 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          set -euo pipefail
           TAG="${GITHUB_REF_NAME}"
-          if gh release view "${TAG}" >/dev/null 2>&1; then
-            gh release upload "${TAG}" dist/release/* --clobber
+          NOTES_FILE="dist/release/NOTES.md"
+          if [[ -f CHANGELOG.md ]]; then
+            awk -v tag="## ${TAG}" '
+              index($0, tag) == 1 && (length($0) == length(tag) || substr($0, length(tag)+1, 1) ~ /[[:space:](]/) { found=1; next }
+              found && /^## / { exit }
+              found { print }
+            ' CHANGELOG.md > "${NOTES_FILE}"
+          fi
+
+          if [[ -s "${NOTES_FILE}" ]]; then
+            if gh release view "${TAG}" >/dev/null 2>&1; then
+              gh release upload "${TAG}" dist/release/*.zip dist/release/SHA256SUMS.txt --clobber
+              gh release edit "${TAG}" --notes-file "${NOTES_FILE}"
+            else
+              gh release create "${TAG}" dist/release/*.zip dist/release/SHA256SUMS.txt \
+                --title "Antigravity Agent Bridge ${TAG}" \
+                --notes-file "${NOTES_FILE}"
+            fi
           else
-            gh release create "${TAG}" dist/release/* \
-              --title "Antigravity Agent Bridge ${TAG}" \
-              --generate-notes
+            if gh release view "${TAG}" >/dev/null 2>&1; then
+              gh release upload "${TAG}" dist/release/*.zip dist/release/SHA256SUMS.txt --clobber
+            else
+              gh release create "${TAG}" dist/release/*.zip dist/release/SHA256SUMS.txt \
+                --title "Antigravity Agent Bridge ${TAG}" \
+                --generate-notes
+            fi
           fi

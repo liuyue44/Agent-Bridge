@@ -780,5 +780,14 @@ func (s *Store) save() error {
 	if err != nil {
 		return err
 	}
-	return os.Rename(f.Name(), filepath.Join(s.dataDir, "bridge-state.json"))
+	dst := filepath.Join(s.dataDir, "bridge-state.json")
+	var renameErr error
+	for i := 0; i < 3; i++ {
+		renameErr = os.Rename(f.Name(), dst)
+		if renameErr == nil {
+			return nil
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	return renameErr
 }

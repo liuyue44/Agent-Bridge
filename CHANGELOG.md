@@ -1,0 +1,75 @@
+# 更新日志 (Changelog)
+
+本文件记录 **Antigravity Agent Bridge** 各版本的主要功能更新与问题修复。
+
+## v0.3.4 (2026-12-07)
+
+### 问题修复（Windows & macOS）
+- **修复任务中止状态误判（双端）**：中止 Codex 会话时改为先取消上下文再终止进程树，并在 `app-server` 未收到 `turn/completed` 且进程异常退出时不再误判成功；`agent_control(action="abort")` 同步取消对应后台任务，确保统一记录为 `aborted`。
+- **消除 Windows 后台子进程闪黑框 & 扩容 Job Object**：Windows 下统一为后台 CLI 子进程（`pi.cmd` / `codex.exe` / `omp.exe`）设置 `HideWindow: true`；将 Job Object 进程列表缓冲区从 64 扩容至 256 并兼容 `ERROR_MORE_DATA`，避免大型并发构建时内存监控归零；为 `clipboard_windows.go` 补充 `runtime.KeepAlive` 保活；为 `bridge-state.json` 落盘重命名加入短重试防杀软短暂锁文件。
+- **修复 macOS 非 POSIX Shell 兼容**：支持默认登录 `$SHELL` 为 `fish`（按冒号拼接 `$PATH`）以及 `nu`/`tcsh`/`csh`（回退 `/bin/zsh -lc`）。
+- **修复 `CODEX_HOME` / `CODEX_CLI_PATH` 波浪号展开**：环境变量中包含 `~/` 时自动展开为用户主目录。
+- **优化 macOS 热附着实时性**：`WatchRolloutTurn` 在监听目录的同时监听目标 `.jsonl` 文件本身，解决 macOS `kqueue` 仅靠 1.5s 定时器刷新的延迟。
+- **老版 Codex CLI 删除兜底**：当本机 Codex 尚不支持 `codex delete` 子命令时，校验 originator 确认属本插件创建后安全删除对应 rollout 文件。
+
+### 新增功能
+- **更新日志三联动**：新增 `CHANGELOG.md`，GitHub Actions 发版时自动提取对应版本中文日志写入 Release Notes，并在右侧看板「设置 → 插件版本与上游更新」内直接展示更新内容。
+
+---
+
+## v0.3.3 (2026-12-07)
+
+### 问题修复（macOS）
+- **修复 macOS BSD `ps` 参数差异**：改用跨平台 POSIX 参数 `ps -ax -o pid,ppid,pgid,rss`，修复 macOS 下进程树内存监控、活跃进程数、内存硬限 watchdog 恒为 0 的问题。
+- **固定 Unix Socket 路径防 `$TMPDIR` 漂移**：非 Windows 默认固定为 `/tmp/antigravity-agent-bridge-<uid>.sock`（权限 `0600`），避免 macOS GUI 与终端 `$TMPDIR` 不一致导致 `wait` 和热附着断连。
+- **统一展开派发请求中的 `~/` 路径**：在 `Hub.DispatchAsync` 入口统一展开 `cwd`、`images`、`output_dir`、`output_file`、`add_dirs` 的 `~/` 前缀。
+- **加固 macOS `pbcopy` 中文编码**：清理可能继承的 `__CF_USER_TEXT_ENCODING` 并显式设置 `LANG=en_US.UTF-8`、`LC_ALL=en_US.UTF-8`、`LC_CTYPE=UTF-8`。
+- 补全 `codex unarchive` 环境变量置顶、看板外链回退复制改走原生剪贴板、修正 README 中 macOS BSD `mktemp` 写法。
+
+---
+
+## v0.3.2 (2026-12-07)
+
+### 问题修复与优化
+- **Codex 模型列表通用兜底 + 60 分钟缓存**：优先毫秒级直读本地 `model_catalog_json` / `models_cache.json`（0 次启动 CLI）；两者均缺失时自动通过官方 `codex app-server` 的 `model/list` RPC 兜底查询并缓存 60 分钟（监听 `config.toml` 变化，失败 5 分钟冷却），自定义模型名同步保留为默认项。
+- **修复 `config.toml` 中 `~/` 路径未展开**：正确解析 `model_catalog_json` 与 `projectlessWorkspaceRoot` 中的 `~/` 路径。
+- **多版本 NVM 子进程 `PATH` 置顶**：拉起 `codex` / `pi` / `omp` 时把二进制所在目录置于子进程 `PATH` 首位，确保 `#!/usr/bin/env node` 精确命中对应 Node 运行时。
+
+---
+
+## v0.3.1 (2026-12-07)
+
+### 新增功能
+- **首次使用默认配置告知弹窗**：首次打开右侧看板自动弹窗说明内置自动分流规则、默认模型来源、`agent-bridge wait` 唤醒机制与安全边界，支持一键复制覆盖规则与本机 `agent-bridge` 路径；已读状态持久化在服务端 `bridge-state.json`（仅弹一次，随时可在「设置」重看）。
+- 完善 `README.md` 使用行为、自定义改法与 `wait` 白名单配置说明。
+
+---
+
+## v0.3.0 (2026-12-07)
+
+### 新增功能
+- **正式支持 macOS（Apple Silicon `darwin/arm64` & Intel `darwin/amd64`）**：
+  - GUI 进程自动补全 `PATH`（login shell / Homebrew / NVM / Volta / fnm / mise / Bun / pnpm / `Codex.app`）；
+  - 原生 `pbcopy` 剪贴板写入与独立进程组（`Setpgid`）连根清理及进程树内存监控；
+  - 新增 `scripts/build-install.sh`，GitHub Actions 同步产出 `windows-amd64`、`darwin-arm64`、`darwin-amd64` 插件包；
+  - 更新器保底写入 `bin/` 可执行权限位（`0755`）并采用新 inode 原子替换，兼容 Apple Silicon 代码签名机制；
+  - 前端快捷键提示适配 macOS（`⌘+Enter`）。
+
+---
+
+## v0.2.2 (2026-12-06)
+
+- 精简模型可见工具与 `wait` 返回负载（默认省略重复 `prompt`、头尾截断防爆上下文），完善零轮询等待规范；
+- 新增 GitHub Releases 自动检查更新（6 小时缓存）与 SHA256 校验原子热替换自更新。
+
+## v0.2.1 (2026-12-05)
+
+- 支持在总览与会话头对**本插件拉起的对话**执行单条/批量删除，严格保护外部原生对话防误删。
+
+## v0.2.0 (2026-12-04)
+
+- 重构右侧协作看板为 Obsidian 控制台风格，新增插件式思考与工具调用轨迹时间轴（含命令/路径摘要）与 VS Code 风格底部输入卡片。
+
+## v0.1.0 (2026-11-28)
+
+- 首个可用版本：纯 Go 单文件 MCP App 后端，支持 Codex `app-server`、OMP / Pi RPC 并发调度、Named Pipe 零轮询唤醒与 Windows Job Object 进程树管控。

@@ -33,6 +33,9 @@ func WatchRolloutTurn(ctx context.Context, path string, startOffset int64, threa
 	if err := watcher.Add(dir); err != nil {
 		return "", err
 	}
+	// On macOS kqueue, watching a directory alone does not report append writes
+	// to an existing file; watch the file itself too when it exists.
+	fileWatched := watcher.Add(path) == nil
 
 	offset := startOffset
 	reader := bufio.NewReaderSize(nil, 64<<10)
@@ -124,6 +127,9 @@ func WatchRolloutTurn(ctx context.Context, path string, startOffset int64, threa
 			}
 			if filepath.Base(ev.Name) != base {
 				continue
+			}
+			if !fileWatched {
+				fileWatched = watcher.Add(path) == nil
 			}
 			if text, done, err := drain(); done || err != nil {
 				return text, err

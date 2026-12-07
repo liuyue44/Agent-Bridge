@@ -27,7 +27,7 @@ const (
 	defaultAPIBase = "https://api.github.com"
 	defaultTTL     = 6 * time.Hour
 	maxZipFileSize = 256 << 20 // 256 MiB per extracted entry
-	maxNotesRunes  = 800
+	maxNotesRunes  = 2000
 )
 
 type Options struct {

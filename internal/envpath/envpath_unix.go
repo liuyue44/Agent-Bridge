@@ -98,9 +98,9 @@ func envWithPrependDir(baseEnv []string, dir string) []string {
 }
 
 func probeLoginShellPath() []string {
-	shell := strings.TrimSpace(os.Getenv("SHELL"))
+	shell, args := buildShellProbeArgs(strings.TrimSpace(os.Getenv("SHELL")))
 	if shell == "" {
-		shell = "/bin/zsh"
+		return nil
 	}
 	if _, err := os.Stat(shell); err != nil {
 		return nil
@@ -111,7 +111,7 @@ func probeLoginShellPath() []string {
 
 	// Use a non-interactive login shell (-lc) so /etc/zprofile and ~/.zprofile
 	// (e.g. Homebrew shellenv) load quickly without blocking on interactive prompts.
-	cmd := exec.CommandContext(ctx, shell, "-lc", `printf '\n`+pathMarker+`%s`+pathMarker+`\n' "$PATH"`)
+	cmd := exec.CommandContext(ctx, shell, args...)
 	cmd.Stdin = nil
 	out, err := cmd.Output()
 	if err != nil {
@@ -122,6 +122,23 @@ func probeLoginShellPath() []string {
 		return nil
 	}
 	return filepath.SplitList(extracted)
+}
+
+func buildShellProbeArgs(shell string) (string, []string) {
+	if shell == "" {
+		shell = "/bin/zsh"
+	}
+	posixCmd := `printf '\n` + pathMarker + `%s` + pathMarker + `\n' "$PATH"`
+	switch strings.ToLower(filepath.Base(shell)) {
+	case "fish":
+		// fish stores $PATH as a space-separated list; join with ':' for filepath.SplitList.
+		return shell, []string{"-lc", `printf '\n` + pathMarker + `%s` + pathMarker + `\n' (string join : $PATH)`}
+	case "zsh", "bash", "sh", "ksh", "dash":
+		return shell, []string{"-lc", posixCmd}
+	default:
+		// Non-POSIX shells (e.g. nu, tcsh, csh) use incompatible syntax; fall back to /bin/zsh.
+		return "/bin/zsh", []string{"-lc", posixCmd}
+	}
 }
 
 func extractMarkedPath(out []byte) (string, bool) {
