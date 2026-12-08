@@ -367,14 +367,16 @@ func TestAppServerSemanticToolsAndOutput(t *testing.T) {
 	handleAppServerNotification("item/commandExecution/outputDelta", []byte(`{"itemId":"cmd-1","delta":"Settings.swift:12: ass_color = .white\n"}`), "s1", "t1", emit, st)
 	handleAppServerNotification("item/completed", []byte(`{"item":{"id":"cmd-1","type":"commandExecution","command":"/bin/zsh -lc \"rg -n 'ass_color' CreateSomething\"","commandActions":[{"type":"search","command":"rg -n 'ass_color' CreateSomething","query":"ass_color","path":"CreateSomething"}],"aggregatedOutput":"Settings.swift:12: ass_color = .white\n","exitCode":0,"durationMs":145,"status":"completed"}}`), "s1", "t1", emit, st)
 
-	// 2. fileChange with changes + diff
-	handleAppServerNotification("item/completed", []byte(`{"item":{"id":"fc-1","type":"fileChange","status":"completed","changes":[{"path":"Sources/Settings.swift","kind":{"type":"update"},"diff":"@@ -1 +1 @@\n-old\n+new"}]}}`), "s1", "t1", emit, st)
+	// 2. fileChange with streamed failure output + diff preserves error diagnostics
+	handleAppServerNotification("item/fileChange/outputDelta", []byte(`{"itemId":"fc-1","delta":"\u001b[31"}`), "s1", "t1", emit, st)
+	handleAppServerNotification("item/fileChange/outputDelta", []byte(`{"itemId":"fc-1","delta":"mpatch failed: context mismatch\u001b[0m\n"}`), "s1", "t1", emit, st)
+	handleAppServerNotification("item/completed", []byte(`{"item":{"id":"fc-1","type":"fileChange","status":"failed","changes":[{"path":"Sources/Settings.swift","kind":{"type":"update"},"diff":"@@ -1 +1 @@\n-old\n+new"}]}}`), "s1", "t1", emit, st)
 
 	// 3. reasoning fallback when no summaryTextDelta arrived
 	handleAppServerNotification("item/completed", []byte(`{"item":{"id":"r-1","type":"reasoning","summary":["**Inspecting VC cache settings**"]}}`), "s1", "t1", emit, st)
 
-	if len(events) != 5 {
-		t.Fatalf("expected 5 events (start, output, end, fileChange, reasoning), got %d: %+v", len(events), events)
+	if len(events) != 6 {
+		t.Fatalf("expected 6 events (start, output, end, fc-output, fileChange, reasoning), got %d: %+v", len(events), events)
 	}
 	if events[0].Kind != core.EventToolStart || events[0].ToolAction != "search" || events[0].ToolName != "search" || events[0].Text != "ass_color · CreateSomething" || events[0].Command != "rg -n 'ass_color' CreateSomething" {
 		t.Fatalf("unexpected tool_start: %+v", events[0])
@@ -385,11 +387,14 @@ func TestAppServerSemanticToolsAndOutput(t *testing.T) {
 	if events[2].Kind != core.EventToolEnd || events[2].Output != "Settings.swift:12: ass_color = .white" || events[2].DurationMs != 145 || events[2].IsError {
 		t.Fatalf("unexpected tool_end: %+v", events[2])
 	}
-	if events[3].Kind != core.EventToolEnd || events[3].ToolAction != "edit" || events[3].Text != "Sources/Settings.swift" || !strings.Contains(events[3].Output, "+new") {
-		t.Fatalf("unexpected fileChange event: %+v", events[3])
+	if events[3].Kind != core.EventToolOutput || events[3].Text != "patch failed: context mismatch\n" {
+		t.Fatalf("unexpected split-ANSI fileChange outputDelta: %+v", events[3])
 	}
-	if events[4].Kind != core.EventThinking || events[4].Text != "**Inspecting VC cache settings**" {
-		t.Fatalf("unexpected reasoning fallback event: %+v", events[4])
+	if events[4].Kind != core.EventToolEnd || events[4].ToolAction != "edit" || !events[4].IsError || events[4].Text != "Sources/Settings.swift" || !strings.HasPrefix(events[4].Output, "patch failed: context mismatch") || !strings.Contains(events[4].Output, "+new") {
+		t.Fatalf("unexpected fileChange event: %+v", events[4])
+	}
+	if events[5].Kind != core.EventThinking || events[5].Text != "**Inspecting VC cache settings**" {
+		t.Fatalf("unexpected reasoning fallback event: %+v", events[5])
 	}
 }
 
@@ -399,7 +404,7 @@ func TestReadRolloutHistoryToolClassificationAndOutput(t *testing.T) {
 		`{"timestamp":"2026-12-08T10:00:00Z","type":"response_item","payload":{"type":"function_call","name":"exec_command","call_id":"c1","arguments":"{\"cmd\":\"/bin/zsh -lc \\\"rg -n ass_color Sources\\\"\"}"}}`,
 		`{"timestamp":"2026-12-08T10:00:01Z","type":"response_item","payload":{"type":"function_call_output","call_id":"c1","output":"Chunk ID: 1\nWall time: 0.05 seconds\nProcess exited with code 0\nOutput:\nSources/A.swift:4:ass_color\n"}}`,
 		`{"timestamp":"2026-12-08T10:00:02Z","type":"response_item","payload":{"type":"custom_tool_call","name":"apply_patch","call_id":"c2","input":"*** Begin Patch\n*** Update File: Sources/A.swift\n@@\n-a\n+b\n*** End Patch"}}`,
-		`{"timestamp":"2026-12-08T10:00:03Z","type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"c2","output":"Success. Updated the following files:\nM Sources/A.swift"}}`,
+		`{"timestamp":"2026-12-08T10:00:03Z","type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"c2","output":"Exit code: 1\nOutput:\napply_patch failed: hunk mismatch"}}`,
 	}, "\n") + "\n"
 	if err := os.WriteFile(p, []byte(lines), 0o644); err != nil {
 		t.Fatal(err)
@@ -412,7 +417,7 @@ func TestReadRolloutHistoryToolClassificationAndOutput(t *testing.T) {
 	if msgs[0].ToolAction != "search" || msgs[0].ToolName != "search" || msgs[0].Command != "rg -n ass_color Sources" || msgs[0].Output != "Sources/A.swift:4:ass_color" || msgs[0].IsError {
 		t.Fatalf("unexpected first history tool: %+v", msgs[0])
 	}
-	if msgs[1].ToolAction != "edit" || msgs[1].ToolName != "edit" || msgs[1].Text != "Sources/A.swift" || !strings.Contains(msgs[1].Output, "*** Update File:") {
+	if msgs[1].ToolAction != "edit" || msgs[1].ToolName != "edit" || !msgs[1].IsError || msgs[1].Text != "Sources/A.swift" || !strings.HasPrefix(msgs[1].Output, "apply_patch failed: hunk mismatch") || !strings.Contains(msgs[1].Output, "*** Update File:") {
 		t.Fatalf("unexpected apply_patch history tool: %+v", msgs[1])
 	}
 }

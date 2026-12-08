@@ -191,9 +191,31 @@ func TestStripShellWrapperAndClassifyCommand(t *testing.T) {
 		t.Fatalf("StripShellWrapper cmd: got %q", got)
 	}
 
+	if got := StripShellWrapper(`C:\Program Files\PowerShell\7\pwsh.exe -Command git show --stat 8806e21`); got != `git show --stat 8806e21` {
+		t.Fatalf("StripShellWrapper unquoted pwsh path: got %q", got)
+	}
+	if got := StripShellWrapper(`C:\Program Files\PowerShell\7\pwsh.exe -NoProfile -Command "Get-Content -LiteralPath C:/foo/SKILL.md"`); got != `Get-Content -LiteralPath C:/foo/SKILL.md` {
+		t.Fatalf("StripShellWrapper unquoted pwsh quoted cmd: got %q", got)
+	}
+
 	act, name, sum, unwrapped := ClassifyShellCommand(`/bin/zsh -lc "rg -n 'ass_outline_color|ass_color' CreateSomething/Settings"`)
 	if act != "search" || name != "search" || !strings.Contains(sum, "ass_outline_color|ass_color") || !strings.HasPrefix(unwrapped, "rg -n") {
 		t.Fatalf("ClassifyShellCommand rg: act=%q name=%q sum=%q unwrapped=%q", act, name, sum, unwrapped)
+	}
+
+	act, name, sum, _ = ClassifyShellCommand(`C:\Program Files\PowerShell\7\pwsh.exe -Command Get-Content -LiteralPath C:/Users/me/SKILL.md`)
+	if act != "read" || name != "read" || !strings.Contains(sum, "SKILL.md") {
+		t.Fatalf("ClassifyShellCommand pwsh Get-Content: act=%q name=%q sum=%q", act, name, sum)
+	}
+
+	act, name, _, _ = ClassifyShellCommand(`/bin/zsh -lc "cat a.txt | tee b.txt"`)
+	if act != "run" || name != "shell" {
+		t.Fatalf("ClassifyShellCommand pipe to tee must stay run: act=%q name=%q", act, name)
+	}
+
+	act, name, _, _ = ClassifyShellCommand(`/bin/zsh -lc "rg -n foo src | head -n 20"`)
+	if act != "search" || name != "search" {
+		t.Fatalf("ClassifyShellCommand pipe to head should stay search: act=%q name=%q", act, name)
 	}
 
 	act, name, sum, _ = ClassifyShellCommand(`/bin/bash -lc "sed -n '1,80p' Sources/SettingDetailModel.swift"`)
@@ -208,6 +230,72 @@ func TestStripShellWrapperAndClassifyCommand(t *testing.T) {
 
 	if got := StripANSI("\x1b[32mPASS\x1b[0m\r\nok\tpkg"); got != "PASS\nok\tpkg" {
 		t.Fatalf("StripANSI: got %q", got)
+	}
+	var carry string
+	p1 := StripANSIStream("ok \x1b[31", &carry)
+	p2 := StripANSIStream("mFAIL\x1b[0m", &carry)
+	if p1+p2 != "ok FAIL" || carry != "" {
+		t.Fatalf("StripANSIStream split CSI: p1=%q p2=%q carry=%q", p1, p2, carry)
+	}
+
+	// Long cross-chunk OSC hyperlink (> 64B) must not leak URL tail.
+	var oscCarry string
+	o1 := StripANSIStream("link:\x1b]8;;https://example.com/"+strings.Repeat("a", 80), &oscCarry)
+	o2 := StripANSIStream("tail-segment\x07click\x1b]8;;\x07", &oscCarry)
+	if o1+o2 != "link:click" || oscCarry != "" {
+		t.Fatalf("StripANSIStream long OSC: o1=%q o2=%q carry=%q", o1, o2, oscCarry)
+	}
+
+	// sort -o (including combined short flags like -ro) and sed write scripts must stay run.
+	if act, _, _, _ := ClassifyShellCommand(`/bin/zsh -lc "cat a.txt | sort -o sorted.txt"`); act != "run" {
+		t.Fatalf("sort -o must stay run, got %q", act)
+	}
+	if act, _, _, _ := ClassifyShellCommand(`/bin/zsh -lc "cat a.txt | sort -ro sorted.txt"`); act != "run" {
+		t.Fatalf("sort -ro must stay run, got %q", act)
+	}
+	if act, _, _, _ := ClassifyShellCommand(`/bin/zsh -lc "cat a.txt | sed -n 'w out.txt'"`); act != "run" {
+		t.Fatalf("sed -n 'w out.txt' must stay run, got %q", act)
+	}
+	if act, _, _, _ := ClassifyShellCommand(`pwsh.exe -Command "Get-Content a.txt | Where-Object { Set-Content -Path b.txt -Value $_ }"`); act != "run" {
+		t.Fatalf("Where-Object script block must stay run, got %q", act)
+	}
+	// Oversized CSI (> 64B) split across chunks must discard cleanly without leaking tail bytes.
+	var bigCSICarry string
+	c1 := StripANSIStream("head:\x1b["+strings.Repeat("1;", 40), &bigCSICarry)
+	c2 := StripANSIStream("32mTAIL\x1b[0m", &bigCSICarry)
+	if c1+c2 != "head:TAIL" || bigCSICarry != "" {
+		t.Fatalf("StripANSIStream oversized CSI: c1=%q c2=%q carry=%q", c1, c2, bigCSICarry)
+	}
+	// Oversized OSC (> 2048B) ending with ESC, followed by an empty chunk, then \ in next chunk must terminate cleanly.
+	var bigOSCCarry string
+	b1 := StripANSIStream("pre:\x1b]8;;https://example.com/"+strings.Repeat("x", 2200)+"\x1b", &bigOSCCarry)
+	bEmpty := StripANSIStream("", &bigOSCCarry)
+	b2 := StripANSIStream("\\post", &bigOSCCarry)
+	if b1+bEmpty+b2 != "pre:post" || bigOSCCarry != "" {
+		t.Fatalf("StripANSIStream oversized OSC split ST: b1=%q b2=%q carry=%q", b1, b2, bigOSCCarry)
+	}
+	// Non-shell Windows executable followed by pwsh.exe argument must NOT be stripped.
+	if got := StripShellWrapper(`C:\Tools\runner.cmd C:\pwsh.exe -Command Get-Date`); got != `C:\Tools\runner.cmd C:\pwsh.exe -Command Get-Date` {
+		t.Fatalf("StripShellWrapper must not strip runner.cmd: got %q", got)
+	}
+	// Escaped pipe inside rg pattern must remain a search.
+	if act, _, _, _ := ClassifyShellCommand(`/bin/zsh -lc "rg -F foo\\|bar . | head -n 20"`); act != "search" {
+		t.Fatalf("escaped pipe in rg must stay search, got %q", act)
+	}
+	// Unicode Kelvin sign in Windows path must not shift .exe byte index.
+	if got := StripShellWrapper("C:\\\u212a Tools\\pwsh.exe -Command Get-Location"); got != "Get-Location" {
+		t.Fatalf("StripShellWrapper Unicode path: got %q", got)
+	}
+	// Plain-text apply_patch verification error must be detected as error for patch tools,
+	// but NOT when an explicit exit code 0 is present on a regular shell read.
+	if out, isErr := CleanRolloutToolOutputForTool("apply_patch", json.RawMessage(`"apply_patch verification failed: Failed to find expected lines"`), 4096); !isErr || !strings.HasPrefix(out, "apply_patch verification failed:") {
+		t.Fatalf("CleanRolloutToolOutputForTool plain-text patch error: out=%q isErr=%v", out, isErr)
+	}
+	if out, isErr := CleanRolloutToolOutputForTool("shell", json.RawMessage(`"Exit code: 0\nOutput:\nfailed to apply patch in old log\n"`), 4096); isErr || out != "failed to apply patch in old log" {
+		t.Fatalf("CleanRolloutToolOutputForTool explicit exit 0 must not misflag: out=%q isErr=%v", out, isErr)
+	}
+	if out, isErr := CleanRolloutToolOutput(json.RawMessage(`"failed to apply patch in plain note"`), 4096); isErr || out != "failed to apply patch in plain note" {
+		t.Fatalf("CleanRolloutToolOutput without patch toolName must not guess error: out=%q isErr=%v", out, isErr)
 	}
 
 	out, isErr := CleanRolloutToolOutput(json.RawMessage(`"Chunk ID: abc\nWall time: 0.12 seconds\nProcess exited with code 1\nOutput:\n\u001b[31mboom\u001b[0m\n"`), 4096)
@@ -385,5 +473,188 @@ func TestWaitTimeoutPolicyPersistence(t *testing.T) {
 	defer reloaded.Close()
 	if got := reloaded.Policy().WaitTimeoutSec; got != 3600 {
 		t.Fatalf("reloaded WaitTimeoutSec = %d, want 3600", got)
+	}
+}
+
+type fakeReuseAdapter struct {
+	kind  AgentKind
+	seq   int
+	block chan struct{}
+}
+
+func (f *fakeReuseAdapter) Kind() AgentKind                                    { return f.kind }
+func (f *fakeReuseAdapter) DisplayName() string                                { return string(f.kind) }
+func (f *fakeReuseAdapter) CheckHealth(context.Context) (string, string, error) { return "1.0", "", nil }
+func (f *fakeReuseAdapter) ListModels(context.Context, bool) ([]ModelInfo, error) {
+	return nil, nil
+}
+func (f *fakeReuseAdapter) DiscoverSessions(context.Context, int) ([]SessionInfo, error) {
+	return nil, nil
+}
+func (f *fakeReuseAdapter) Dispatch(_ context.Context, req DispatchRequest, emit EmitFunc) (string, string, error) {
+	if f.block != nil {
+		<-f.block
+	}
+	sid := req.SessionID
+	if sid == "" {
+		f.seq++
+		sid = "sess-" + string(rune('0'+f.seq))
+		if emit != nil {
+			emit(Event{Kind: EventSessionUpdate, SessionID: sid})
+		}
+	}
+	return sid, "ok:" + sid, nil
+}
+func (f *fakeReuseAdapter) Control(context.Context, string, ControlAction) error { return nil }
+func (f *fakeReuseAdapter) Close() error                                         { return nil }
+
+func TestShortWindowSameJobSessionReuse(t *testing.T) {
+	dir := t.TempDir()
+	store := NewStore(dir)
+	reg := NewRegistry()
+	ad := &fakeReuseAdapter{kind: AgentCodex}
+	reg.Register(ad)
+	hub := NewHub(reg, store)
+
+	waitDone := func(id string) *TaskRecord {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		res := store.WaitTasks(ctx, []string{id}, "all")
+		if len(res) != 1 || res[0].Status != TaskCompleted {
+			t.Fatalf("task %s did not complete: %+v", id, res)
+		}
+		return res[0]
+	}
+
+	// 1. Native external Codex Desktop session in same cwd must NEVER be hijacked.
+	store.UpsertSession(SessionInfo{
+		Key:        "codex:user-desktop",
+		Agent:      AgentCodex,
+		SessionID:  "user-desktop",
+		Originator: "Codex Desktop",
+		Cwd:        `E:\angcodex`,
+		Mode:       ModeHistory,
+		Status:     TaskCompleted,
+		UpdatedAt:  time.Now().UTC(),
+	})
+
+	// 2. Round 1 review creates plugin-owned sess-1.
+	t1, err := hub.DispatchAsync(DispatchRequest{
+		Agent:   AgentCodex,
+		Cwd:     `E:\angcodex`,
+		Sandbox: "read-only",
+		Alias:   "gpt-review-v0310",
+		Prompt:  "Round 1 review",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r1 := waitDone(t1.ID)
+	if r1.SessionID != "sess-1" || r1.ReusedSession {
+		t.Fatalf("expected fresh sess-1, got %+v", r1)
+	}
+
+	// 3. Round 2 review with -r2 suffix (and normalized slash/case cwd) reuses sess-1!
+	t2, err := hub.DispatchAsync(DispatchRequest{
+		Agent:   AgentCodex,
+		Cwd:     `e:/angcodex/`,
+		Sandbox: "read-only",
+		Alias:   "gpt-review-v0310-r2",
+		Prompt:  "Round 2 review",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r2 := waitDone(t2.ID)
+	if r2.SessionID != "sess-1" || !r2.ReusedSession || !r2.AutoReused {
+		t.Fatalf("expected Round 2 review to reuse sess-1, got %+v", r2)
+	}
+
+	// 4. Separate coding role (`codex-impl`, workspace-write) gets its own sess-2,
+	// while subsequent review (`codex-recheck`, read-only) still routes back to reviewer sess-1!
+	t3, err := hub.DispatchAsync(DispatchRequest{
+		Agent:   AgentCodex,
+		Cwd:     `E:\angcodex`,
+		Sandbox: "workspace-write",
+		Alias:   "codex-impl",
+		Prompt:  "Implement feature",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r3 := waitDone(t3.ID)
+	if r3.SessionID != "sess-2" {
+		t.Fatalf("expected distinct coding role to start sess-2, got %+v", r3)
+	}
+
+	t4, err := hub.DispatchAsync(DispatchRequest{
+		Agent:   AgentCodex,
+		Cwd:     `E:\angcodex`,
+		Sandbox: "read-only",
+		Alias:   "codex-recheck",
+		Prompt:  "Round 3 review",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r4 := waitDone(t4.ID)
+	if r4.SessionID != "sess-1" {
+		t.Fatalf("expected review role to route back to reviewer sess-1, got %+v", r4)
+	}
+
+	// 5. Explicit NewSession=true forces a fresh sess-3 even with same alias/cwd.
+	t5, err := hub.DispatchAsync(DispatchRequest{
+		Agent:      AgentCodex,
+		Cwd:        `E:\angcodex`,
+		Sandbox:    "read-only",
+		Alias:      "codex-recheck",
+		NewSession: true,
+		Prompt:     "Clean-room audit",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r5 := waitDone(t5.ID)
+	if r5.SessionID != "sess-3" || r5.ReusedSession {
+		t.Fatalf("expected NewSession=true to create sess-3, got %+v", r5)
+	}
+
+	// 6. Persist & reload Store (simulating plugin restart before DiscoverSessions):
+	// matching role (`review`) reuses sess-3, while unnamed task does NOT cross-bleed into named review role,
+	// and ReuseWindowSec=-1 disables all implicit reuse.
+	hub.Close()
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reloaded := NewStore(dir)
+	defer reloaded.Close()
+	matched, autoReused, ok := reloaded.MatchReusableSession(DispatchRequest{
+		Agent:   AgentCodex,
+		Cwd:     `E:\angcodex`,
+		Sandbox: "read-only",
+		Alias:   "review",
+		Prompt:  "Post-restart follow-up check",
+	}, time.Now().UTC())
+	if !ok || !autoReused || matched.SessionID != "sess-3" {
+		t.Fatalf("expected post-restart reuse of sess-3 for matching review role, got ok=%v auto=%v matched=%+v", ok, autoReused, matched)
+	}
+	if _, _, ok := reloaded.MatchReusableSession(DispatchRequest{
+		Agent:   AgentCodex,
+		Cwd:     `E:\angcodex`,
+		Sandbox: "read-only",
+		Prompt:  "Unnamed unrelated question",
+	}, time.Now().UTC()); ok {
+		t.Fatal("unnamed task must not implicitly bleed into a named review-role session")
+	}
+	reloaded.SetPolicy(ResourcePolicy{ReuseWindowSec: -1})
+	if _, _, ok := reloaded.MatchReusableSession(DispatchRequest{
+		Agent:   AgentCodex,
+		Cwd:     `E:\angcodex`,
+		Sandbox: "read-only",
+		Alias:   "codex-recheck",
+		Prompt:  "Disabled reuse check",
+	}, time.Now().UTC()); ok {
+		t.Fatal("ReuseWindowSec=-1 must disable all implicit reuse including alias matching")
 	}
 }

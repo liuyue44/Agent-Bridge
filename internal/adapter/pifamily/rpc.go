@@ -20,11 +20,35 @@ import (
 
 // rpcSession wraps a single long-lived `pi --mode rpc` or `omp --mode rpc` subprocess.
 // Each concurrent conversation gets its own isolated rpcSession instance and Job Object.
+type rpcLaunchConfig struct {
+	sandbox    string
+	toolsKey   string
+	model      string
+	reasoning  string
+	cwd        string
+	memLimitMB int
+}
+
+func (c rpcLaunchConfig) compatibleWith(next rpcLaunchConfig) bool {
+	if c.sandbox != next.sandbox || c.toolsKey != next.toolsKey || c.cwd != next.cwd || c.memLimitMB != next.memLimitMB {
+		return false
+	}
+	if next.model != "" && !strings.EqualFold(c.model, next.model) {
+		return false
+	}
+	if next.reasoning != "" && !strings.EqualFold(c.reasoning, next.reasoning) {
+		return false
+	}
+	return true
+}
+
 type rpcSession struct {
 	cmd    *exec.Cmd
 	stdin  io.WriteCloser
 	stdout io.ReadCloser
+	stderr *tailBuffer
 	guard  *proclimit.Guard
+	cfg    rpcLaunchConfig
 
 	writeGate chan struct{}
 	reqSeq    atomic.Int64
@@ -37,6 +61,41 @@ type rpcSession struct {
 	respWait  map[string]chan rpcResponse
 	turn      *activeTurn
 	doneCh    chan struct{}
+}
+
+type tailBuffer struct {
+	mu  sync.Mutex
+	max int
+	buf []byte
+}
+
+func newTailBuffer(max int) *tailBuffer {
+	return &tailBuffer{max: max}
+}
+
+func (b *tailBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if len(p) >= b.max {
+		b.buf = append(b.buf[:0], p[len(p)-b.max:]...)
+		return len(p), nil
+	}
+	if len(b.buf)+len(p) > b.max {
+		drop := len(b.buf) + len(p) - b.max
+		copy(b.buf, b.buf[drop:])
+		b.buf = b.buf[:len(b.buf)-drop]
+	}
+	b.buf = append(b.buf, p...)
+	return len(p), nil
+}
+
+func (b *tailBuffer) String() string {
+	if b == nil {
+		return ""
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return strings.TrimSpace(core.StripANSI(string(b.buf)))
 }
 
 type rpcResponse struct {
@@ -76,6 +135,8 @@ func startRPCSession(ctx context.Context, bin string, args []string, cwd, knownS
 		_ = stdin.Close()
 		return nil, err
 	}
+	stderrBuf := newTailBuffer(4 << 10)
+	cmd.Stderr = stderrBuf
 	if err := cmd.Start(); err != nil {
 		_ = stdin.Close()
 		_ = stdout.Close()
@@ -91,6 +152,7 @@ func startRPCSession(ctx context.Context, bin string, args []string, cwd, knownS
 		cmd:       cmd,
 		stdin:     stdin,
 		stdout:    stdout,
+		stderr:    stderrBuf,
 		guard:     guard,
 		writeGate: make(chan struct{}, 1),
 		sessionID: knownSessionID,
@@ -125,6 +187,9 @@ func startRPCSession(ctx context.Context, bin string, args []string, cwd, knownS
 	}
 	if !s.touch() {
 		_ = s.Close()
+		if errTxt := s.stderr.String(); errTxt != "" {
+			return nil, fmt.Errorf("rpc process exited during startup: %s", errTxt)
+		}
 		return nil, errors.New("rpc process exited during startup")
 	}
 	return s, nil
@@ -151,12 +216,23 @@ func (s *rpcSession) readLoop() {
 		delete(s.respWait, id)
 	}
 	if s.turn != nil {
-		err := scanner.Err()
-		if err == nil {
-			err = errors.New("rpc process exited")
-		}
+		err := s.attachStderr("rpc process exited", scanner.Err())
 		s.turn.doneCh <- turnOutcome{text: s.turn.buf.String(), err: err}
 		s.turn = nil
+	}
+}
+
+func (s *rpcSession) attachStderr(defaultMsg string, cause error) error {
+	errTxt := s.stderr.String()
+	switch {
+	case cause != nil && errTxt != "":
+		return fmt.Errorf("%w: %s", cause, errTxt)
+	case cause != nil:
+		return cause
+	case errTxt != "":
+		return fmt.Errorf("%s: %s", defaultMsg, errTxt)
+	default:
+		return errors.New(defaultMsg)
 	}
 }
 
@@ -432,7 +508,7 @@ func (s *rpcSession) call(ctx context.Context, payload map[string]any) (rpcRespo
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
-		return rpcResponse{}, errors.New("rpc session closed")
+		return rpcResponse{}, s.attachStderr("rpc session closed", nil)
 	}
 	s.respWait[id] = ch
 	s.lastUsed = time.Now()
@@ -442,21 +518,33 @@ func (s *rpcSession) call(ctx context.Context, payload map[string]any) (rpcRespo
 		s.mu.Lock()
 		delete(s.respWait, id)
 		s.mu.Unlock()
-		return rpcResponse{}, err
+		// Wait briefly for readLoop (which closes doneCh after cmd.Wait()) so any
+		// stderr flushed by an exiting child is captured in tailBuffer.
+		select {
+		case <-s.doneCh:
+		case <-time.After(150 * time.Millisecond):
+		}
+		return rpcResponse{}, s.attachStderr("rpc write failed", err)
 	}
 
 	select {
 	case resp, ok := <-ch:
 		if !ok {
-			return rpcResponse{}, errors.New("rpc session closed while waiting response")
+			return rpcResponse{}, s.attachStderr("rpc session closed while waiting response", nil)
 		}
 		return resp, nil
 	case <-ctx.Done():
 		s.mu.Lock()
 		delete(s.respWait, id)
 		s.mu.Unlock()
-		return rpcResponse{}, ctx.Err()
+		return rpcResponse{}, s.attachStderr("rpc call canceled", ctx.Err())
 	}
+}
+
+func (s *rpcSession) hasActiveTurn() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return !s.closed && s.turn != nil
 }
 
 func (s *rpcSession) writeJSON(ctx context.Context, v any) error {

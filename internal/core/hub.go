@@ -65,12 +65,34 @@ func (h *Hub) DispatchAsync(req DispatchRequest) (*TaskRecord, error) {
 	if req.MemoryLimitMB == 0 {
 		req.MemoryLimitMB = h.Store.Policy().HardLimitMB
 	}
-	if req.SessionID == "" && req.Alias != "" {
-		if existing, ok := h.Store.ResolveAlias(req.Agent, req.Alias); ok {
+
+	now := time.Now().UTC()
+	runCtx, cancel := context.WithCancel(context.Background())
+
+	// Atomically match & claim any eligible idle session under h.mu so concurrent
+	// dispatches never race onto the same idle session.
+	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		cancel()
+		return nil, fmt.Errorf("hub is closed")
+	}
+
+	var matchedTitle string
+	if req.SessionID != "" {
+		req.ReusedSession = true
+	} else if !req.NewSession && !req.AttachHot && !req.Worktree {
+		if existing, autoReused, ok := h.Store.MatchReusableSession(req, now); ok {
 			req.SessionID = existing.SessionID
 			req.Resume = true
+			req.ReusedSession = true
+			req.AutoReused = autoReused
+			matchedTitle = existing.Title
 			if existing.Mode == ModeHot {
 				req.AttachHot = true
+			}
+			if req.Alias == "" && existing.Alias != "" {
+				req.Alias = existing.Alias
 			}
 		}
 	}
@@ -81,47 +103,56 @@ func (h *Hub) DispatchAsync(req DispatchRequest) (*TaskRecord, error) {
 		tempSessID = "pending-" + req.TaskID
 	}
 	sessKey := MakeSessionKey(req.Agent, tempSessID)
+	if req.NewSession && req.Alias != "" {
+		h.Store.ClearAlias(req.Agent, req.Alias, req.Cwd, sessKey)
+	}
 	if isNewPluginSession {
 		h.Store.MarkOwned(sessKey)
 	}
 	mode := ModeManaged
 	if req.AttachHot && req.SessionID != "" {
 		mode = ModeHot
-	} else if hb := h.HotBridge(); hb != nil && req.SessionID != "" && hb.HasHotSession(req.Agent, req.SessionID) {
+	} else if hb := h.hotBridge; hb != nil && req.SessionID != "" && hb.HasHotSession(req.Agent, req.SessionID) {
 		mode = ModeHot
 	}
 
-	now := time.Now().UTC()
-	task := &TaskRecord{
-		ID:         req.TaskID,
-		Agent:      req.Agent,
-		SessionKey: sessKey,
-		SessionID:  tempSessID,
-		Alias:      req.Alias,
-		Mode:       mode,
-		Prompt:     req.Prompt,
-		Model:      req.Model,
-		Reasoning:  req.ReasoningEffort,
-		Sandbox:    req.Sandbox,
-		Cwd:        req.Cwd,
-		Status:     TaskRunning,
-		CreatedAt:  now,
-		UpdatedAt:  now,
+	if matchedTitle == "" && req.ReusedSession {
+		if prev, ok := h.Store.GetSession(sessKey); ok && prev.Title != "" {
+			matchedTitle = prev.Title
+		}
 	}
-	runCtx, cancel := context.WithCancel(context.Background())
-	h.mu.Lock()
-	if h.closed {
-		h.mu.Unlock()
-		cancel()
-		return nil, fmt.Errorf("hub is closed")
+
+	task := &TaskRecord{
+		ID:            req.TaskID,
+		Agent:         req.Agent,
+		SessionKey:    sessKey,
+		SessionID:     tempSessID,
+		Alias:         req.Alias,
+		Mode:          mode,
+		Prompt:        req.Prompt,
+		Model:         req.Model,
+		Reasoning:     req.ReasoningEffort,
+		Sandbox:       req.Sandbox,
+		Cwd:           req.Cwd,
+		Status:        TaskRunning,
+		IsImage:       isImageDispatchRequest(req),
+		ReusedSession: req.ReusedSession,
+		AutoReused:    req.AutoReused,
+		CreatedAt:     now,
+		UpdatedAt:     now,
 	}
 	h.tasks.Add(1)
 	h.cancelTasks[task.ID] = cancel
-	h.mu.Unlock()
-
 	h.Store.PutTask(task)
 
-	title := trimTitle(req.Prompt)
+	title := matchedTitle
+	if title == "" {
+		title = trimTitle(req.Prompt)
+	}
+	activity := "已启动"
+	if req.ReusedSession {
+		activity = "续接对话…"
+	}
 	startedAt := now
 	h.Store.UpsertSession(SessionInfo{
 		Key:           sessKey,
@@ -134,12 +165,14 @@ func (h *Hub) DispatchAsync(req DispatchRequest) (*TaskRecord, error) {
 		Cwd:           req.Cwd,
 		Model:         req.Model,
 		Thinking:      req.ReasoningEffort,
+		Sandbox:       req.Sandbox,
 		ActiveTask:    task.ID,
-		LastActivity:  "已启动",
+		LastActivity:  activity,
 		StartedAt:     &startedAt,
 		MemoryLimitMB: req.MemoryLimitMB,
 		UpdatedAt:     now,
 	})
+	h.mu.Unlock()
 
 	h.Store.AppendEvent(Event{
 		Kind:       EventTaskStarted,
@@ -170,13 +203,19 @@ func (h *Hub) runTask(ctx context.Context, cancel context.CancelFunc, ad Adapter
 	var genImages []string
 	seenImages := make(map[string]bool)
 
-	migrate := func(id string) bool {
+	migrate := func(id string, fallbackNew bool) bool {
 		if id == "" || id == currentSessID {
 			return false
 		}
 		oldKey := currentKey
 		currentSessID, currentKey = id, MakeSessionKey(req.Agent, id)
-		h.Store.MigrateSession(oldKey, currentKey)
+		if !strings.Contains(string(oldKey), ":pending-") && fallbackNew {
+			task.ReusedSession = false
+			task.AutoReused = false
+			h.Store.RebindFallbackTask(oldKey, currentKey, task.ID)
+		} else {
+			h.Store.MigrateSession(oldKey, currentKey)
+		}
 		task.SessionID, task.SessionKey = currentSessID, currentKey
 		return true
 	}
@@ -184,7 +223,8 @@ func (h *Hub) runTask(ctx context.Context, cancel context.CancelFunc, ad Adapter
 	emit := func(ev Event) {
 		ev.Agent = req.Agent
 		ev.TaskID = task.ID
-		if migrate(ev.SessionID) {
+		fallbackNew, _ := ev.Meta["fallbackNew"].(bool)
+		if migrate(ev.SessionID, fallbackNew) {
 			task.UpdatedAt = time.Now().UTC()
 			h.Store.PutTask(&task)
 			src := ""
@@ -195,7 +235,6 @@ func (h *Hub) runTask(ctx context.Context, cancel context.CancelFunc, ad Adapter
 				Key:        currentKey,
 				Agent:      req.Agent,
 				SessionID:  currentSessID,
-				Alias:      req.Alias,
 				Title:      trimTitle(req.Prompt),
 				Mode:       task.Mode,
 				Status:     TaskRunning,
@@ -203,6 +242,7 @@ func (h *Hub) runTask(ctx context.Context, cancel context.CancelFunc, ad Adapter
 				Source:     src,
 				Model:      req.Model,
 				Thinking:   req.ReasoningEffort,
+				Sandbox:    req.Sandbox,
 				ActiveTask: task.ID,
 			})
 		}
@@ -246,7 +286,7 @@ func (h *Hub) runTask(ctx context.Context, cancel context.CancelFunc, ad Adapter
 
 	finalSessID, finalText, err := ad.Dispatch(ctx, req, emit)
 	var mode SessionMode
-	if migrate(finalSessID) {
+	if migrate(finalSessID, false) {
 		mode = task.Mode
 	}
 	if finalText == "" {
@@ -257,6 +297,9 @@ func (h *Hub) runTask(ctx context.Context, cancel context.CancelFunc, ad Adapter
 	task.UpdatedAt = now
 	task.FinishedAt = &now
 	task.GeneratedImages = genImages
+	if len(genImages) > 0 {
+		task.IsImage = true
+	}
 
 	switch {
 	case err != nil && (ctx.Err() == context.Canceled || errors.Is(err, context.Canceled)):
@@ -283,12 +326,12 @@ func (h *Hub) runTask(ctx context.Context, cancel context.CancelFunc, ad Adapter
 		Key:          currentKey,
 		Agent:        req.Agent,
 		SessionID:    currentSessID,
-		Alias:        req.Alias,
 		Mode:         mode,
 		Status:       task.Status,
 		Cwd:          req.Cwd,
 		Model:        req.Model,
 		Thinking:     req.ReasoningEffort,
+		Sandbox:      req.Sandbox,
 		ActiveTask:   "",
 		LastActivity: doneLabel,
 		UpdatedAt:    now,
@@ -332,19 +375,24 @@ func (h *Hub) AbortTask(taskID string) error {
 	h.mu.Lock()
 	cancel, ok := h.cancelTasks[taskID]
 	h.mu.Unlock()
-	if ok {
-		cancel()
+	if !ok {
+		if task, exists := h.Store.GetTask(taskID); exists && isTerminal(task.Status) {
+			// Task already finished; never send a session-wide abort that would interrupt
+			// a newer turn reusing the same session.
+			return nil
+		}
+		return fmt.Errorf("task not found or not running: %s", taskID)
 	}
+	cancel()
 	if task, exists := h.Store.GetTask(taskID); exists {
+		if sess, sOk := h.Store.GetSession(task.SessionKey); sOk && sess.ActiveTask != "" && sess.ActiveTask != taskID {
+			return nil
+		}
 		if ad, err := h.Registry.Get(task.Agent); err == nil {
-			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-			defer cancel()
+			ctx, cancelCtrl := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancelCtrl()
 			_ = ad.Control(ctx, task.SessionID, ControlAction{Action: "abort"})
 		}
-		return nil
-	}
-	if !ok {
-		return fmt.Errorf("task not found or not running: %s", taskID)
 	}
 	return nil
 }

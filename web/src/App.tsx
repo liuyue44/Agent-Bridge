@@ -120,14 +120,65 @@ function pushTraceStep(
   });
 }
 
-function appendEvents(prev: Record<string, StreamEvent[]>, events: BridgeEvent[]) {
-  const next = { ...prev };
+function remapEventsByTaskMap(
+  prev: Record<string, StreamEvent[]>,
+  taskKeyMap: Record<string, string>
+): Record<string, StreamEvent[]> {
+  let next: Record<string, StreamEvent[]> | null = null;
+  for (const [bucketKey, list] of Object.entries(prev)) {
+    if (!list || list.length === 0) continue;
+    let movedAny = false;
+    const stay: StreamEvent[] = [];
+    for (const ev of list) {
+      const targetKey = ev.taskId ? taskKeyMap[ev.taskId] : "";
+      if (targetKey && targetKey !== bucketKey) {
+        movedAny = true;
+        next ??= { ...prev };
+        const dst = next[targetKey] === prev[targetKey] ? [...(next[targetKey] || [])] : next[targetKey] || [];
+        const seen = new Set(dst.map((e) => e.seq));
+        if (!seen.has(ev.seq)) {
+          dst.push({ ...ev, sessionKey: targetKey });
+          dst.sort((a, b) => a.seq - b.seq);
+          if (dst.length > 400) dst.splice(0, dst.length - 400);
+        }
+        next[targetKey] = dst;
+      } else {
+        stay.push(ev);
+      }
+    }
+    if (movedAny && next) {
+      if (stay.length === 0 && bucketKey.includes(":pending-")) {
+        delete next[bucketKey];
+      } else {
+        next[bucketKey] = stay;
+      }
+    }
+  }
+  return next ?? prev;
+}
+
+function appendEvents(
+  prev: Record<string, StreamEvent[]>,
+  events: BridgeEvent[],
+  taskKeyMap: Record<string, string>
+) {
+  let learned = false;
   for (const ev of events) {
-    const key = ev.sessionKey || `${ev.agent}:${ev.sessionId}`;
+    const rawKey = ev.sessionKey || `${ev.agent}:${ev.sessionId}`;
+    if (ev.taskId && rawKey && !rawKey.includes(":pending-") && taskKeyMap[ev.taskId] !== rawKey) {
+      taskKeyMap[ev.taskId] = rawKey;
+      learned = true;
+    }
+  }
+  const base = learned ? remapEventsByTaskMap(prev, taskKeyMap) : prev;
+  const next = { ...base };
+  for (const ev of events) {
+    const mappedKey = ev.taskId ? taskKeyMap[ev.taskId] : "";
+    const key = mappedKey || ev.sessionKey || `${ev.agent}:${ev.sessionId}`;
     const existing = next[key];
     const tail = existing?.at(-1);
     if (tail && ev.seq <= tail.seq) continue;
-    const bucket = existing === prev[key] ? [...(existing || [])] : existing;
+    const bucket = existing === base[key] ? [...(existing || [])] : existing;
     const canMergeStream =
       ((ev.kind === "delta" || ev.kind === "thinking") && tail?.kind === ev.kind && tail.taskId === ev.taskId) ||
       (ev.kind === "tool_output" &&
@@ -146,7 +197,7 @@ function appendEvents(prev: Record<string, StreamEvent[]>, events: BridgeEvent[]
         text: mergedText,
       };
     } else {
-      bucket.push(ev);
+      bucket.push(mappedKey ? { ...ev, sessionKey: mappedKey } : ev);
       if (bucket.length > 400) bucket.splice(0, bucket.length - 400);
     }
     next[key] = bucket;
@@ -620,6 +671,7 @@ export function AppView() {
     softWarnMb: 1536,
     hardLimitMb: 0,
     waitTimeoutSec: 1800,
+    reuseWindowSec: 1800,
   });
   const [modelsByAgent, setModelsByAgent] = useState<Partial<Record<AgentKind, ModelInfo[]>>>({});
   const [health, setHealth] = useState<AgentHealth[]>([]);
@@ -668,7 +720,10 @@ export function AppView() {
   const hasModelsRef = useRef(false);
   const onboardingPromptedRef = useRef(false);
   const selectedKeyRef = useRef<string>("");
+  const pendingFocusRef = useRef<string>("");
+  const taskKeyByTaskIdRef = useRef<Record<string, string>>({});
   const sessionsRef = useRef<SessionInfo[]>([]);
+  const tasksRef = useRef<TaskRecord[]>([]);
   const transientSessionRef = useRef<SessionInfo | null>(null);
 
   useLayoutEffect(() => {
@@ -678,6 +733,10 @@ export function AppView() {
   useLayoutEffect(() => {
     sessionsRef.current = sessions;
   }, [sessions]);
+
+  useLayoutEffect(() => {
+    tasksRef.current = tasks;
+  }, [tasks]);
 
   useLayoutEffect(() => {
     transientSessionRef.current = transientSession;
@@ -745,51 +804,100 @@ export function AppView() {
 
   const applySnapshot = useCallback((snap: SnapshotPayload | null | undefined) => {
     if (!snap) return;
-    if (snap.focusSessionKey) {
-      selectedKeyRef.current = snap.focusSessionKey;
-      setSelectedKey(snap.focusSessionKey);
-    }
     const version = snap.stateVersion;
+    const nextTasks =
+      (typeof version !== "number" || version >= stateVerRef.current) && Array.isArray(snap.tasks)
+        ? snap.tasks
+        : undefined;
+    const knownTasks = nextTasks ?? tasksRef.current;
+    let mapUpdated = false;
+    for (const t of knownTasks) {
+      if (t.id && t.sessionKey && !t.sessionKey.includes(":pending-") && taskKeyByTaskIdRef.current[t.id] !== t.sessionKey) {
+        taskKeyByTaskIdRef.current[t.id] = t.sessionKey;
+        mapUpdated = true;
+      }
+    }
+    if (mapUpdated) {
+      setEventsBySession((evPrev) => remapEventsByTaskMap(evPrev, taskKeyByTaskIdRef.current));
+    }
+
+    const resolvePendingKey = (rawKey: string): string => {
+      const pendingMarker = ":pending-";
+      const pendingIdx = rawKey.indexOf(pendingMarker);
+      if (pendingIdx <= 0) return "";
+      const agentPart = rawKey.slice(0, pendingIdx);
+      const taskId = rawKey.slice(pendingIdx + pendingMarker.length);
+      const migrated = knownTasks.find(
+        (t) => t.id === taskId && t.agent === agentPart && t.sessionKey && t.sessionKey !== rawKey
+      );
+      return migrated?.sessionKey || taskKeyByTaskIdRef.current[taskId] || "";
+    };
+
+    const mergePendingEvents = (oldKey: string, newKey: string) => {
+      if (!oldKey || !newKey || oldKey === newKey) return;
+      setEventsBySession((evPrev) => {
+        const remapped = remapEventsByTaskMap(evPrev, taskKeyByTaskIdRef.current);
+        const oldEvs = remapped[oldKey];
+        if (!oldEvs || oldEvs.length === 0) return remapped;
+        const nextMap = { ...remapped };
+        delete nextMap[oldKey];
+        const existing = nextMap[newKey] || [];
+        const seenSeq = new Set(existing.map((e) => e.seq));
+        nextMap[newKey] = [
+          ...oldEvs.filter((e) => !seenSeq.has(e.seq)),
+          ...existing,
+        ].sort((a, b) => a.seq - b.seq);
+        return nextMap;
+      });
+    };
+
+    let resolvedFocusKey = snap.focusSessionKey || "";
+    if (resolvedFocusKey) {
+      const migratedFocus = resolvePendingKey(resolvedFocusKey);
+      if (migratedFocus) {
+        mergePendingEvents(resolvedFocusKey, migratedFocus);
+        pendingFocusRef.current = "";
+        resolvedFocusKey = migratedFocus;
+      } else if (resolvedFocusKey.includes(":pending-")) {
+        pendingFocusRef.current = resolvedFocusKey;
+      } else {
+        pendingFocusRef.current = "";
+      }
+      selectedKeyRef.current = resolvedFocusKey;
+      setSelectedKey(resolvedFocusKey);
+      setViewMode("chat");
+    }
     if (typeof version !== "number" || version >= stateVerRef.current) {
       if (typeof version === "number") stateVerRef.current = version;
       if (snap.policy) setPolicy(snap.policy);
       const nextSessions = snap.sessions;
-      const nextTasks = Array.isArray(snap.tasks) ? snap.tasks : undefined;
       if (Array.isArray(nextSessions)) {
         sessionsRef.current = nextSessions;
         setSessions(nextSessions);
 
-        const curKey = snap.focusSessionKey || selectedKeyRef.current;
+        if (pendingFocusRef.current) {
+          const migratedPending = resolvePendingKey(pendingFocusRef.current);
+          if (migratedPending) {
+            mergePendingEvents(pendingFocusRef.current, migratedPending);
+            pendingFocusRef.current = "";
+            if (!resolvedFocusKey) resolvedFocusKey = migratedPending;
+          }
+        }
+
+        if (resolvedFocusKey && !resolvedFocusKey.includes(":pending-")) {
+          // Ensure any earlier events buffered under a pending key for tasks belonging to resolvedFocusKey are swept now.
+          setEventsBySession((evPrev) => remapEventsByTaskMap(evPrev, taskKeyByTaskIdRef.current));
+        }
+
+        const curKey = resolvedFocusKey || selectedKeyRef.current;
         let nextKey = curKey;
         if (curKey && !nextSessions.some((s) => s.key === curKey)) {
-          const pendingMarker = ":pending-";
-          const pendingIdx = curKey.indexOf(pendingMarker);
-          let migratedKey = "";
-          if (pendingIdx > 0 && nextTasks) {
-            const taskId = curKey.slice(pendingIdx + pendingMarker.length);
-            const migrated = nextTasks.find(
-              (t) => t.id === taskId && t.sessionKey && t.sessionKey !== curKey
-            );
-            if (migrated) {
-              migratedKey = migrated.sessionKey;
-            }
-          }
+          const migratedKey = resolvePendingKey(curKey);
           if (migratedKey) {
             nextKey = migratedKey;
-            setEventsBySession((evPrev) => {
-              const oldEvs = evPrev[curKey];
-              if (!oldEvs || oldEvs.length === 0) return evPrev;
-              const nextMap = { ...evPrev };
-              delete nextMap[curKey];
-              const existing = nextMap[migratedKey] || [];
-              const seenSeq = new Set(existing.map((e) => e.seq));
-              nextMap[migratedKey] = [
-                ...oldEvs.filter((e) => !seenSeq.has(e.seq)),
-                ...existing,
-              ].sort((a, b) => a.seq - b.seq);
-              return nextMap;
-            });
-          } else if (transientSessionRef.current?.key === curKey) {
+            if (pendingFocusRef.current === curKey) pendingFocusRef.current = "";
+            mergePendingEvents(curKey, migratedKey);
+          } else if (transientSessionRef.current?.key === curKey || pendingFocusRef.current === curKey) {
             nextKey = curKey;
           } else {
             const first = nextSessions.find(
@@ -803,12 +911,18 @@ export function AppView() {
           );
           nextKey = first?.key || nextSessions[0]?.key || "";
         }
+        if (nextKey && !nextKey.includes(":pending-") && nextSessions.some((s) => s.key === nextKey)) {
+          pendingFocusRef.current = "";
+        }
         if (nextKey !== selectedKeyRef.current) {
           selectedKeyRef.current = nextKey;
           setSelectedKey(nextKey);
         }
       }
-      if (nextTasks) setTasks(nextTasks);
+      if (nextTasks) {
+        tasksRef.current = nextTasks;
+        setTasks(nextTasks);
+      }
     }
     if (snap.models) {
       hasModelsRef.current = true;
@@ -828,7 +942,7 @@ export function AppView() {
   }, []);
 
   useEffect(() => {
-    const app = new App({ name: "Antigravity Agent Bridge", version: "0.3.9" }, {});
+    const app = new App({ name: "Antigravity Agent Bridge", version: "0.3.10" }, {});
     appRef.current = app;
     receivedSnapshotRef.current = false;
     let alive = true;
@@ -842,7 +956,7 @@ export function AppView() {
       if (pending.length === 0) return;
       const batch = pending;
       pending = [];
-      setEventsBySession((prev) => appendEvents(prev, batch));
+      setEventsBySession((prev) => appendEvents(prev, batch, taskKeyByTaskIdRef.current));
     };
     const disconnect = () => {
       if (!alive) return;
@@ -887,7 +1001,7 @@ export function AppView() {
             cursorRef.current = data.cursor;
           }
           applySnapshot(data);
-          if (!Array.isArray(data.events)) continue;
+          if (!Array.isArray(data.events) || data.events.length === 0) continue;
           const events: BridgeEvent[] = data.events;
           let split = events.length;
           while (
@@ -1202,6 +1316,7 @@ export function AppView() {
         agent: newAgent,
         sessionId: newThreadId.trim(),
         alias: newAlias.trim(),
+        newSession: !newThreadId.trim() && !newAttachHot,
         attachHot: newAttachHot,
         resume: Boolean(newThreadId.trim()),
         cwd: newCwd.trim(),
@@ -1214,6 +1329,7 @@ export function AppView() {
       if (res?.task?.sessionKey) {
         transientSessionRef.current = null;
         setTransientSession(null);
+        pendingFocusRef.current = res.task.sessionKey.includes(":pending-") ? res.task.sessionKey : "";
         selectedKeyRef.current = res.task.sessionKey;
         setSelectedKey(res.task.sessionKey);
         setViewMode("chat");
@@ -1303,6 +1419,7 @@ export function AppView() {
       transientSessionRef.current = subSess;
       setTransientSession(subSess);
     }
+    pendingFocusRef.current = "";
     selectedKeyRef.current = key;
     setSelectedKey(key);
     setViewMode("chat");
@@ -1421,6 +1538,7 @@ export function AppView() {
         softWarnMb: next.softWarnMb,
         hardLimitMb: next.hardLimitMb,
         waitTimeoutSec: next.waitTimeoutSec || 1800,
+        reuseWindowSec: next.reuseWindowSec ?? 1800,
       });
       if (res?.policy) setPolicy(res.policy);
       flash("运行策略已保存");
@@ -1491,6 +1609,7 @@ export function AppView() {
           className="sess-item-btn"
           title={`${shortLabel(s)}\nID: ${s.sessionId}${s.cwd ? `\n目录: ${s.cwd}` : ""}`}
           onClick={() => {
+            pendingFocusRef.current = "";
             setSelectedKey(s.key);
             setViewMode("chat");
             setDrawerOpen(false);
@@ -1632,6 +1751,7 @@ export function AppView() {
                   type="button"
                   className="worker-pill-main"
                   onClick={() => {
+                    pendingFocusRef.current = "";
                     setSelectedKey(s.key);
                     setViewMode("chat");
                   }}
@@ -1766,6 +1886,7 @@ export function AppView() {
               filterAgent={filterAgent}
               canMessageHost={canMessageHost}
               onFocusSession={(k) => {
+                pendingFocusRef.current = "";
                 setSelectedKey(k);
                 setViewMode("chat");
               }}
@@ -2146,7 +2267,7 @@ export function AppView() {
                               : "completed"
                         }`}
                       />
-                      <strong>v{updateInfo?.currentVersion || "0.3.9"}</strong>
+                      <strong>v{updateInfo?.currentVersion || "0.3.10"}</strong>
                       {updateInfo?.restartRequired && updateInfo.appliedVersion ? (
                         <span className="mono-metric" style={{ color: "var(--ok, #34d399)" }}>
                           已安装 v{updateInfo.appliedVersion}（请开关插件重载）
@@ -2269,6 +2390,22 @@ export function AppView() {
                     <option value={3600}>3600 秒（60 分钟）</option>
                     <option value={7200}>7200 秒（2 小时）</option>
                     <option value={14400}>14400 秒（4 小时）</option>
+                  </select>
+                </div>
+                <div className="field">
+                  <label>短时同任务自动续接窗口（同目录空闲插件对话自动复用已读上下文）</label>
+                  <select
+                    className="select"
+                    value={policy.reuseWindowSec ?? 1800}
+                    onChange={(e) =>
+                      handleUpdatePolicy({ ...policy, reuseWindowSec: Number(e.target.value) })
+                    }
+                  >
+                    <option value={-1}>关闭自动续接（未传 session_id 时总是新建对话）</option>
+                    <option value={600}>600 秒（10 分钟）</option>
+                    <option value={1800}>1800 秒（30 分钟，默认）</option>
+                    <option value={3600}>3600 秒（60 分钟）</option>
+                    <option value={7200}>7200 秒（2 小时）</option>
                   </select>
                 </div>
 

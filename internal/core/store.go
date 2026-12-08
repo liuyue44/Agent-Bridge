@@ -7,6 +7,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -26,7 +27,8 @@ const (
 
 type persistedState struct {
 	Aliases           map[SessionKey]string `json:"aliases"`
-	Owned             []SessionKey          `json:"owned,omitempty"`
+	AliasCwds         map[SessionKey]string `json:"aliasCwds,omitempty"`
+	Owned             []SessionKey          `json:"owned"`
 	Tasks             []*TaskRecord         `json:"tasks"`
 	Policy            *ResourcePolicy       `json:"policy,omitempty"`
 	OnboardingVersion int                   `json:"onboardingVersion,omitempty"`
@@ -39,6 +41,7 @@ type Store struct {
 	dataDir           string
 	sessions          map[SessionKey]*SessionInfo
 	aliases           map[SessionKey]string
+	aliasCwds         map[SessionKey]string
 	owned             map[SessionKey]bool
 	tasks             map[string]*TaskRecord
 	events            []Event
@@ -61,10 +64,11 @@ func NewStore(dataDir string) *Store {
 		dataDir:      dataDir,
 		sessions:     make(map[SessionKey]*SessionInfo),
 		aliases:      make(map[SessionKey]string),
+		aliasCwds:    make(map[SessionKey]string),
 		owned:        make(map[SessionKey]bool),
 		tasks:        make(map[string]*TaskRecord),
 		sessEvents:   make(map[SessionKey][]Event),
-		policy:       ResourcePolicy{SoftWarnMB: 1536, HardLimitMB: 0, WaitTimeoutSec: DefaultWaitTimeoutSec},
+		policy:       ResourcePolicy{SoftWarnMB: 1536, HardLimitMB: 0, WaitTimeoutSec: DefaultWaitTimeoutSec, ReuseWindowSec: DefaultSessionReuseSec},
 		stateVersion: 1,
 		notifyCh:     make(chan struct{}),
 	}
@@ -151,6 +155,17 @@ func (s *Store) SetPolicy(p ResourcePolicy) ResourcePolicy {
 		}
 	} else {
 		p.WaitTimeoutSec = min(max(p.WaitTimeoutSec, 30), 86400)
+	}
+	if p.ReuseWindowSec < 0 {
+		p.ReuseWindowSec = -1
+	} else if p.ReuseWindowSec == 0 {
+		if s.policy.ReuseWindowSec != 0 {
+			p.ReuseWindowSec = s.policy.ReuseWindowSec
+		} else {
+			p.ReuseWindowSec = DefaultSessionReuseSec
+		}
+	} else {
+		p.ReuseWindowSec = min(max(p.ReuseWindowSec, 60), 86400)
 	}
 	s.policy = p
 	s.stateChangedLocked()
@@ -286,24 +301,7 @@ func (s *Store) isOwnedLocked(key SessionKey, sess *SessionInfo) bool {
 	if AgentKind(agent) == AgentCodex && sess != nil && isExternalCodexOriginator(sess.Originator) {
 		return false
 	}
-	if s.owned[key] {
-		return true
-	}
-	// Backwards compatibility for pre-existing plugin-launched sessions in bridge-state.json:
-	// require at least one managed task and no hot-attach history.
-	hasManaged := false
-	for _, t := range s.tasks {
-		if t.SessionKey != key {
-			continue
-		}
-		if t.Mode == ModeHot {
-			return false
-		}
-		if t.Mode == ModeManaged {
-			hasManaged = true
-		}
-	}
-	return hasManaged
+	return s.owned[key]
 }
 
 func (s *Store) DeleteSession(key SessionKey) bool {
@@ -319,6 +317,7 @@ func (s *Store) DeleteSession(key SessionKey) bool {
 	}
 	if _, ok := s.aliases[key]; ok {
 		delete(s.aliases, key)
+		delete(s.aliasCwds, key)
 		changed = true
 	}
 	if _, ok := s.owned[key]; ok {
@@ -351,8 +350,12 @@ func (s *Store) MigrateSession(oldKey, newKey SessionKey) {
 	if alias, ok := s.aliases[oldKey]; ok {
 		if _, exists := s.aliases[newKey]; !exists {
 			s.aliases[newKey] = alias
+			if cwd := s.aliasCwds[oldKey]; cwd != "" && s.aliasCwds[newKey] == "" {
+				s.aliasCwds[newKey] = cwd
+			}
 		}
 		delete(s.aliases, oldKey)
+		delete(s.aliasCwds, oldKey)
 		s.scheduleSaveLocked()
 	}
 	if s.owned[oldKey] {
@@ -360,8 +363,57 @@ func (s *Store) MigrateSession(oldKey, newKey SessionKey) {
 		delete(s.owned, oldKey)
 		s.scheduleSaveLocked()
 	}
+	agentStr, id, _ := strings.Cut(string(newKey), ":")
+	if oldSess, ok := s.sessions[oldKey]; ok {
+		if dst, exists := s.sessions[newKey]; exists && dst != nil {
+			if dst.Alias == "" {
+				dst.Alias = oldSess.Alias
+			}
+			if dst.Title == "" {
+				dst.Title = oldSess.Title
+			}
+			if dst.Cwd == "" {
+				dst.Cwd = oldSess.Cwd
+			}
+			if dst.Model == "" {
+				dst.Model = oldSess.Model
+			}
+			if dst.Thinking == "" {
+				dst.Thinking = oldSess.Thinking
+			}
+			if dst.Sandbox == "" {
+				dst.Sandbox = oldSess.Sandbox
+			}
+			if dst.ActiveTask == "" {
+				dst.ActiveTask = oldSess.ActiveTask
+				dst.Status = oldSess.Status
+			}
+			if dst.StartedAt == nil {
+				dst.StartedAt = oldSess.StartedAt
+			}
+			dst.PluginOwned = s.isOwnedLocked(newKey, dst)
+		} else {
+			cp := *oldSess
+			cp.Key = newKey
+			cp.Agent = AgentKind(agentStr)
+			cp.SessionID = id
+			if alias := s.aliases[newKey]; cp.Alias == "" && alias != "" {
+				cp.Alias = alias
+			}
+			cp.PluginOwned = s.isOwnedLocked(newKey, &cp)
+			s.sessions[newKey] = &cp
+		}
+	}
 	delete(s.sessions, oldKey)
-	_, id, _ := strings.Cut(string(newKey), ":")
+	for taskID, t := range s.tasks {
+		if t.SessionKey == oldKey {
+			cp := cloneTaskRecord(t)
+			cp.SessionKey = newKey
+			cp.SessionID = id
+			s.tasks[taskID] = &cp
+			s.scheduleSaveLocked()
+		}
+	}
 	for i := range s.events {
 		if s.events[i].SessionKey == oldKey {
 			s.events[i].SessionKey = newKey
@@ -421,6 +473,9 @@ func (s *Store) upsertSession(info SessionInfo, discovered bool) SessionInfo {
 		if info.Thinking == "" {
 			info.Thinking = existing.Thinking
 		}
+		if info.Sandbox == "" {
+			info.Sandbox = existing.Sandbox
+		}
 		if info.SessionFile == "" {
 			info.SessionFile = existing.SessionFile
 		}
@@ -441,8 +496,13 @@ func (s *Store) upsertSession(info SessionInfo, discovered bool) SessionInfo {
 		}
 	}
 	if info.Alias != "" {
-		if s.aliases[info.Key] != info.Alias {
-			s.aliases[info.Key] = info.Alias
+		changed := s.aliases[info.Key] != info.Alias
+		s.aliases[info.Key] = info.Alias
+		if info.Cwd != "" && s.aliasCwds[info.Key] != info.Cwd {
+			s.aliasCwds[info.Key] = info.Cwd
+			changed = true
+		}
+		if changed {
 			s.scheduleSaveLocked()
 		}
 	} else if a, ok := s.aliases[info.Key]; ok {
@@ -474,7 +534,7 @@ func sessionsEqual(a, b SessionInfo) bool {
 	if a.Key != b.Key || a.Agent != b.Agent || a.SessionID != b.SessionID ||
 		a.Alias != b.Alias || a.Title != b.Title || a.Mode != b.Mode ||
 		a.Status != b.Status || a.Cwd != b.Cwd || a.Model != b.Model ||
-		a.Thinking != b.Thinking || a.SessionFile != b.SessionFile || a.Source != b.Source ||
+		a.Thinking != b.Thinking || a.Sandbox != b.Sandbox || a.SessionFile != b.SessionFile || a.Source != b.Source ||
 		a.Originator != b.Originator || a.PluginOwned != b.PluginOwned ||
 		a.ActiveTask != b.ActiveTask || a.LastActivity != b.LastActivity ||
 		a.MemoryMB != b.MemoryMB || a.PeakMemoryMB != b.PeakMemoryMB ||
@@ -493,18 +553,180 @@ func sessionsEqual(a, b SessionInfo) bool {
 func (s *Store) ResolveAlias(agent AgentKind, alias string) (SessionInfo, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	alias = strings.TrimSpace(alias)
+	if alias == "" {
+		return SessionInfo{}, false
+	}
+	var best *SessionInfo
 	for _, sess := range s.sessions {
-		if (agent == "" || sess.Agent == agent) && sess.Alias != "" && sess.Alias == alias {
-			return *sess, true
+		if (agent == "" || sess.Agent == agent) && sess.Alias != "" && strings.EqualFold(sess.Alias, alias) && !strings.HasPrefix(sess.SessionID, "pending-") {
+			if best == nil || sess.UpdatedAt.After(best.UpdatedAt) || (sess.UpdatedAt.Equal(best.UpdatedAt) && sess.Key > best.Key) {
+				cp := *sess
+				best = &cp
+			}
+		}
+	}
+	if best != nil {
+		return *best, true
+	}
+	var bestKey SessionKey
+	for key, name := range s.aliases {
+		kind, id, _ := strings.Cut(string(key), ":")
+		if strings.EqualFold(name, alias) && (agent == "" || AgentKind(kind) == agent) && !strings.HasPrefix(id, "pending-") {
+			if bestKey == "" || key > bestKey {
+				bestKey = key
+			}
+		}
+	}
+	if bestKey != "" {
+		kind, id, _ := strings.Cut(string(bestKey), ":")
+		return SessionInfo{Key: bestKey, Agent: AgentKind(kind), SessionID: id, Alias: alias, Mode: ModeHistory}, true
+	}
+	return SessionInfo{}, false
+}
+
+func (s *Store) knownSessionCwdLocked(key SessionKey) string {
+	if sess := s.sessions[key]; sess != nil && sess.Cwd != "" {
+		return sess.Cwd
+	}
+	if cwd := s.aliasCwds[key]; cwd != "" {
+		return cwd
+	}
+	var newest *TaskRecord
+	for _, t := range s.tasks {
+		if t.SessionKey == key && t.Cwd != "" {
+			if newest == nil || taskActivityTime(t).After(taskActivityTime(newest)) {
+				newest = t
+			}
+		}
+	}
+	if newest != nil {
+		return newest.Cwd
+	}
+	return ""
+}
+
+// ClearAlias removes alias from existing sessions of agent within the same workspace
+// (when cwd is specified, requires verified matching cwd so aliases in other workspaces
+// remain untouched even immediately after restart before DiscoverSessions).
+func (s *Store) ClearAlias(agent AgentKind, alias, cwd string, keepKey SessionKey) {
+	alias = strings.TrimSpace(alias)
+	cwd = strings.TrimSpace(cwd)
+	if alias == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	matchesWorkspace := func(key SessionKey, sessCwd string) bool {
+		if cwd == "" {
+			return sessCwd == ""
+		}
+		known := sessCwd
+		if known == "" {
+			known = s.knownSessionCwdLocked(key)
+		}
+		return known != "" && sameWorkspacePath(cwd, known)
+	}
+	changed := false
+	for key, sess := range s.sessions {
+		if key == keepKey || (agent != "" && sess.Agent != agent) {
+			continue
+		}
+		if !matchesWorkspace(key, sess.Cwd) {
+			continue
+		}
+		if strings.EqualFold(sess.Alias, alias) {
+			sess.Alias = ""
+			changed = true
 		}
 	}
 	for key, name := range s.aliases {
-		kind, id, _ := strings.Cut(string(key), ":")
-		if name == alias && (agent == "" || AgentKind(kind) == agent) {
-			return SessionInfo{Key: key, Agent: AgentKind(kind), SessionID: id, Alias: alias, Mode: ModeHistory}, true
+		if key == keepKey {
+			continue
+		}
+		kind, _, _ := strings.Cut(string(key), ":")
+		if (agent == "" || AgentKind(kind) == agent) && strings.EqualFold(name, alias) {
+			if !matchesWorkspace(key, "") {
+				continue
+			}
+			delete(s.aliases, key)
+			delete(s.aliasCwds, key)
+			changed = true
 		}
 	}
-	return SessionInfo{}, false
+	if changed {
+		s.stateChangedLocked()
+		s.scheduleSaveLocked()
+	}
+}
+
+// RebindFallbackTask moves only taskID (and its events) from an auto-reused session
+// that no longer existed on disk to the newly created fallback session newKey,
+// leaving any older historical tasks on oldKey intact.
+func (s *Store) RebindFallbackTask(oldKey, newKey SessionKey, taskID string) {
+	if oldKey == "" || newKey == "" || oldKey == newKey || taskID == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.owned[newKey] = true
+	agentStr, id, _ := strings.Cut(string(newKey), ":")
+	if oldSess := s.sessions[oldKey]; oldSess != nil && oldSess.ActiveTask == taskID {
+		oldSess.ActiveTask = ""
+		oldSess.Status = TaskCompleted
+		oldSess.LastActivity = "已完成"
+	}
+	if t := s.tasks[taskID]; t != nil {
+		cp := cloneTaskRecord(t)
+		cp.SessionKey = newKey
+		cp.SessionID = id
+		cp.ReusedSession = false
+		cp.AutoReused = false
+		s.tasks[taskID] = &cp
+		if liveAlias := s.aliases[oldKey]; liveAlias != "" && cp.Alias != "" && strings.EqualFold(liveAlias, cp.Alias) {
+			s.aliases[newKey] = liveAlias
+			if cp.Cwd != "" {
+				s.aliasCwds[newKey] = cp.Cwd
+			}
+		}
+	}
+	for i := range s.events {
+		if s.events[i].SessionKey == oldKey && s.events[i].TaskID == taskID {
+			s.events[i].SessionKey = newKey
+			s.events[i].SessionID = id
+		}
+	}
+	if oldBucket, ok := s.sessEvents[oldKey]; ok {
+		kept := oldBucket[:0]
+		var moved []Event
+		for _, ev := range oldBucket {
+			if ev.TaskID == taskID {
+				ev.SessionKey = newKey
+				ev.SessionID = id
+				moved = append(moved, ev)
+			} else {
+				kept = append(kept, ev)
+			}
+		}
+		s.sessEvents[oldKey] = kept
+		if len(moved) > 0 {
+			s.sessEvents[newKey] = append(moved, s.sessEvents[newKey]...)
+		}
+	}
+	if _, exists := s.sessions[newKey]; !exists {
+		s.sessions[newKey] = &SessionInfo{
+			Key:         newKey,
+			Agent:       AgentKind(agentStr),
+			SessionID:   id,
+			Mode:        ModeManaged,
+			Status:      TaskRunning,
+			ActiveTask:  taskID,
+			PluginOwned: true,
+			UpdatedAt:   time.Now().UTC(),
+		}
+	}
+	s.stateChangedLocked()
+	s.scheduleSaveLocked()
 }
 
 func (s *Store) GetSession(key SessionKey) (SessionInfo, bool) {
@@ -537,10 +759,22 @@ func (s *Store) listSessionsLocked(agent AgentKind) []SessionInfo {
 	return out
 }
 
+func cloneTaskRecord(t *TaskRecord) TaskRecord {
+	cp := *t
+	if len(t.GeneratedImages) > 0 {
+		cp.GeneratedImages = slices.Clone(t.GeneratedImages)
+	}
+	if t.FinishedAt != nil {
+		fin := *t.FinishedAt
+		cp.FinishedAt = &fin
+	}
+	return cp
+}
+
 func (s *Store) PutTask(task *TaskRecord) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	cp := *task
+	cp := cloneTaskRecord(task)
 	s.putTaskLocked(&cp)
 	s.stateChangedLocked()
 	s.scheduleSaveLocked()
@@ -694,6 +928,11 @@ func (s *Store) load() {
 	for k, v := range st.Aliases {
 		s.aliases[k] = v
 	}
+	for k, v := range st.AliasCwds {
+		if v != "" {
+			s.aliasCwds[k] = v
+		}
+	}
 	for _, k := range st.Owned {
 		if k != "" {
 			s.owned[k] = true
@@ -712,6 +951,13 @@ func (s *Store) load() {
 		} else {
 			pol.WaitTimeoutSec = min(max(pol.WaitTimeoutSec, 30), 86400)
 		}
+		if pol.ReuseWindowSec < 0 {
+			pol.ReuseWindowSec = -1
+		} else if pol.ReuseWindowSec == 0 {
+			pol.ReuseWindowSec = DefaultSessionReuseSec
+		} else {
+			pol.ReuseWindowSec = min(max(pol.ReuseWindowSec, 60), 86400)
+		}
 		s.policy = pol
 	}
 	s.onboardingVersion = st.OnboardingVersion
@@ -721,6 +967,20 @@ func (s *Store) load() {
 			t.Error = "interrupted by server restart"
 		}
 		s.putTaskLocked(t)
+	}
+	if st.Owned == nil {
+		// One-time migration for legacy pre-v0.3.3 state files that lacked the "owned" array.
+		hotSeen := make(map[SessionKey]bool)
+		for _, t := range s.tasks {
+			if t.Mode == ModeHot {
+				hotSeen[t.SessionKey] = true
+			}
+		}
+		for _, t := range s.tasks {
+			if t.SessionKey != "" && t.Mode == ModeManaged && !hotSeen[t.SessionKey] {
+				s.owned[t.SessionKey] = true
+			}
+		}
 	}
 }
 
@@ -784,13 +1044,15 @@ func (s *Store) save() error {
 	sort.Slice(owned, func(i, j int) bool { return owned[i] < owned[j] })
 	st := persistedState{
 		Aliases:           maps.Clone(s.aliases),
+		AliasCwds:         maps.Clone(s.aliasCwds),
 		Owned:             owned,
 		Tasks:             make([]*TaskRecord, 0, len(s.tasks)),
 		Policy:            &pol,
 		OnboardingVersion: s.onboardingVersion,
 	}
 	for _, t := range s.tasks {
-		st.Tasks = append(st.Tasks, t)
+		cp := cloneTaskRecord(t)
+		st.Tasks = append(st.Tasks, &cp)
 	}
 	s.mu.RUnlock()
 

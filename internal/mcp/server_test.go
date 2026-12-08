@@ -206,4 +206,22 @@ func TestAppOnboardingDismissFlow(t *testing.T) {
 	if !ok || pol["waitTimeoutSec"] != float64(3600) {
 		t.Fatalf("expected waitTimeoutSec=3600 in set_policy response, got %#v", r4)
 	}
+
+	// agent_open_board must resolve migrated pending-<taskId> focus keys to the real sessionKey.
+	store.PutTask(&core.TaskRecord{
+		ID:         "tsk_mig",
+		Agent:      core.AgentCodex,
+		SessionKey: "codex:real-uuid-99",
+		SessionID:  "real-uuid-99",
+		Status:     core.TaskRunning,
+	})
+	r5 := call(`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"agent_open_board","arguments":{"session_key":"codex:pending-tsk_mig"}}}`)
+	if r5["focusSessionKey"] != "codex:real-uuid-99" {
+		t.Fatalf("expected migrated focusSessionKey=codex:real-uuid-99, got %#v", r5)
+	}
+	// Mismatched agent prefix must NOT resolve across agents.
+	r6 := call(`{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"agent_open_board","arguments":{"session_key":"pi:pending-tsk_mig"}}}`)
+	if r6["focusSessionKey"] != "pi:pending-tsk_mig" {
+		t.Fatalf("expected cross-agent pending key to stay untouched, got %#v", r6)
+	}
 }

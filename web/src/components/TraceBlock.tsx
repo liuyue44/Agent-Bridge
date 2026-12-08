@@ -115,12 +115,44 @@ const VALID_ACTIONS = new Set<ToolActionKind>([
   "tool",
 ]);
 
+function splitLeadingExecToken(s: string): [string, string] {
+  if (s.startsWith('"') || s.startsWith("'")) {
+    const q = s[0];
+    const end = s.indexOf(q, 1);
+    if (end > 1) {
+      return [s.slice(1, end), s.slice(end + 1).trim()];
+    }
+  }
+  if (/^[A-Za-z]:[\\/]/.test(s) || s.startsWith("\\\\")) {
+    const extMatch = s.match(/^([^"']*?\.(?:exe|cmd|bat|com|ps1))(?:\s+([\s\S]*))?$/i);
+    if (extMatch) {
+      return [extMatch[1], (extMatch[2] || "").trim()];
+    }
+  }
+  const sp = s.search(/\s/);
+  return sp < 0 ? [s, ""] : [s.slice(0, sp), s.slice(sp + 1).trim()];
+}
+
 function stripLegacyShellWrapper(raw?: string): string | undefined {
   if (!raw) return undefined;
   const s = raw.trim();
-  const m = s.match(/^(?:\/[^\s]+\/)?(?:zsh|bash|sh|dash|fish)\s+-[a-z]*c\s+(['"])([\s\S]*)\1$/);
-  if (m && m[2]) {
-    return m[1] === '"' ? m[2].replace(/\\(["\\$`])/g, "$1").trim() : m[2].trim();
+  const unixMatch = s.match(/^(?:\/[^\s]+\/)?(?:zsh|bash|sh|dash|fish)\s+-[a-z]*c\s+(['"])([\s\S]*)\1$/);
+  if (unixMatch && unixMatch[2]) {
+    return unixMatch[1] === '"' ? unixMatch[2].replace(/\\(["\\$`])/g, "$1").trim() : unixMatch[2].trim();
+  }
+  const [execTok, afterExec] = splitLeadingExecToken(s);
+  const base = (execTok.split(/[\\/]/).pop() || "").toLowerCase();
+  if ((base === "pwsh" || base === "pwsh.exe" || base === "powershell" || base === "powershell.exe") && afterExec) {
+    const psTail = afterExec.match(
+      /^(?:(?:-(?:NoProfile|NoLogo|NonInteractive|NoP|NoL|STA|MTA)|-(?:ExecutionPolicy|EP|InputFormat|OutputFormat|WindowStyle|W)\s+\S+)\s+)*-(?:Command|c)\s+([\s\S]+)$/i
+    );
+    if (psTail && psTail[1]) {
+      const body = psTail[1].trim();
+      if ((body.startsWith('"') && body.endsWith('"')) || (body.startsWith("'") && body.endsWith("'"))) {
+        return body.slice(1, -1).trim();
+      }
+      return body;
+    }
   }
   return s;
 }
@@ -410,8 +442,8 @@ function formatDurationMs(ms?: number): string {
 function formatExploreSummary(group: ExploreGroupItem): string {
   const parts: string[] = [];
   if (group.searchCount > 0) parts.push(`${group.searchCount} 次搜索`);
-  if (group.readCount > 0) parts.push(`${group.readCount} 个文件`);
-  if (group.listCount > 0) parts.push(`${group.listCount} 次目录`);
+  if (group.readCount > 0) parts.push(`${group.readCount} 次读取`);
+  if (group.listCount > 0) parts.push(`${group.listCount} 次浏览`);
   const detail = parts.join(" · ") || `${group.items.length} 步`;
   return group.running ? `正在探索 · ${detail}` : `已探索 ${detail}`;
 }

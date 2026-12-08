@@ -281,10 +281,12 @@ func readSessionHistory(ctx context.Context, path string, limit int) ([]core.His
 
 	const maxLine = 2 << 20
 	const maxText = 12 << 10
+	const maxToolOut = 6 << 10
 	reader := bufio.NewReaderSize(f, 64<<10)
 	var msgs []core.HistoryMessage
+	toolIdxByCallID := make(map[string]int)
 
-	appendMsg := func(m core.HistoryMessage) {
+	appendMsg := func(m core.HistoryMessage, callID string) {
 		if len(m.Text) > maxText {
 			end := maxText
 			for end > 0 && !utf8.RuneStart(m.Text[end]) {
@@ -293,8 +295,19 @@ func readSessionHistory(ctx context.Context, path string, limit int) ([]core.His
 			m.Text = m.Text[:end] + "\n… [truncated]"
 		}
 		msgs = append(msgs, m)
+		if callID != "" {
+			toolIdxByCallID[callID] = len(msgs) - 1
+		}
 		if limit > 0 && len(msgs) > limit*2 {
-			msgs = append([]core.HistoryMessage(nil), msgs[len(msgs)-limit:]...)
+			drop := len(msgs) - limit
+			msgs = append([]core.HistoryMessage(nil), msgs[drop:]...)
+			for k, idx := range toolIdxByCallID {
+				if idx < drop {
+					delete(toolIdxByCallID, k)
+				} else {
+					toolIdxByCallID[k] = idx - drop
+				}
+			}
 		}
 	}
 
@@ -333,21 +346,35 @@ func readSessionHistory(ctx context.Context, path string, limit int) ([]core.His
 				Timestamp time.Time `json:"timestamp"`
 				Type      string    `json:"type"`
 				Message   *struct {
-					Role    string          `json:"role"`
-					Content json.RawMessage `json:"content"`
+					Role       string          `json:"role"`
+					ToolCallID string          `json:"toolCallId"`
+					IsError    bool            `json:"isError"`
+					Content    json.RawMessage `json:"content"`
 				} `json:"message"`
 			}
 			if json.Unmarshal([]byte(trimmed), &rec) == nil && rec.Type == "message" && rec.Message != nil {
 				role := rec.Message.Role
-				if role == "user" || role == "assistant" {
+				if role == "toolResult" || role == "tool" {
+					if rec.Message.ToolCallID != "" {
+						if idx, ok := toolIdxByCallID[rec.Message.ToolCallID]; ok && idx >= 0 && idx < len(msgs) {
+							if rec.Message.IsError {
+								msgs[idx].IsError = true
+							}
+							if out := extractPiContentText(rec.Message.Content, maxToolOut); out != "" {
+								msgs[idx].Output = out
+							}
+						}
+					}
+				} else if role == "user" || role == "assistant" {
 					var str string
 					if json.Unmarshal(rec.Message.Content, &str) == nil {
 						if t := strings.TrimSpace(str); t != "" {
-							appendMsg(core.HistoryMessage{Role: role, Text: t, Timestamp: rec.Timestamp})
+							appendMsg(core.HistoryMessage{Role: role, Text: t, Timestamp: rec.Timestamp}, "")
 						}
 					} else {
 						var blocks []struct {
 							Type      string          `json:"type"`
+							ID        string          `json:"id"`
 							Text      string          `json:"text"`
 							Thinking  string          `json:"thinking"`
 							Name      string          `json:"name"`
@@ -360,15 +387,34 @@ func readSessionHistory(ctx context.Context, path string, limit int) ([]core.His
 								switch blk.Type {
 								case "thinking":
 									if t := strings.TrimSpace(blk.Thinking); t != "" {
-										appendMsg(core.HistoryMessage{Role: "thinking", Text: t, Timestamp: rec.Timestamp})
+										appendMsg(core.HistoryMessage{Role: "thinking", Text: t, Timestamp: rec.Timestamp}, "")
 									}
 								case "toolCall", "tool_use":
 									if blk.Name != "" {
+										name := blk.Name
+										action := classifyPiToolAction(name)
 										detail := core.SummarizeToolArgs(blk.Arguments)
 										if detail == "" {
 											detail = core.SummarizeToolArgs(blk.Input)
 										}
-										appendMsg(core.HistoryMessage{Role: "tool", ToolName: blk.Name, Text: detail, Timestamp: rec.Timestamp})
+										command := ""
+										if action == "run" {
+											rawCmd := core.ExtractRawToolArg(blk.Arguments, "command", "cmd")
+											if rawCmd == "" {
+												rawCmd = core.ExtractRawToolArg(blk.Input, "command", "cmd")
+											}
+											if rawCmd != "" {
+												action, name, detail, command = core.ClassifyShellCommand(rawCmd)
+											}
+										}
+										appendMsg(core.HistoryMessage{
+											Role:       "tool",
+											ToolName:   name,
+											ToolAction: action,
+											Text:       detail,
+											Command:    command,
+											Timestamp:  rec.Timestamp,
+										}, blk.ID)
 									}
 								case "", "text", "output_text", "input_text":
 									if t := strings.TrimSpace(blk.Text); t != "" {
@@ -377,7 +423,7 @@ func readSessionHistory(ctx context.Context, path string, limit int) ([]core.His
 								}
 							}
 							if joined := strings.Join(textParts, "\n"); joined != "" {
-								appendMsg(core.HistoryMessage{Role: role, Text: joined, Timestamp: rec.Timestamp})
+								appendMsg(core.HistoryMessage{Role: role, Text: joined, Timestamp: rec.Timestamp}, "")
 							}
 						}
 					}
@@ -392,4 +438,30 @@ func readSessionHistory(ctx context.Context, path string, limit int) ([]core.His
 		msgs = msgs[len(msgs)-limit:]
 	}
 	return msgs, nil
+}
+
+func extractPiContentText(raw json.RawMessage, maxBytes int) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var str string
+	if json.Unmarshal(raw, &str) == nil {
+		return core.TruncateUTF8(strings.TrimSpace(core.StripANSI(str)), maxBytes)
+	}
+	var blocks []struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	}
+	if json.Unmarshal(raw, &blocks) == nil {
+		var parts []string
+		for _, b := range blocks {
+			if t := strings.TrimSpace(b.Text); t != "" {
+				parts = append(parts, t)
+			}
+		}
+		if len(parts) > 0 {
+			return core.TruncateUTF8(core.StripANSI(strings.Join(parts, "\n")), maxBytes)
+		}
+	}
+	return ""
 }

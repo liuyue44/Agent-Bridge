@@ -19,8 +19,10 @@ description: 通过 Antigravity Agent Bridge 统一调度本机 Codex、OMP 与 
      - `cwd`：**始终传入当前 Antigravity 对话的工作区路径**，确保会话归属正确且生图自动落盘到工作区
      - `model` / `reasoning_effort`：用户未指定时**省略不传**，直接沿用本机配置（Codex 默认沿用 `~/.codex/config.toml` 的默认模型与思考强度）；用户明确指定时必须原样透传
      - `sandbox`：由主控显式指定（只读分析与纯生图传 `read-only`，代码修改传 `workspace-write`，禁止默认 `danger-full-access`）
-     - `alias`：同 Agent 多并发时指定可读别名（如 `codex-api`、`omp-test`）
-     - `session_id` + `resume: true`：在已有会话上续聊（Codex 归档会话会自动尝试 `unarchive`）
+     - **同任务短时自动续接（避免重复读代码）**：默认 30 分钟窗口内（可在看板「设置」调整或关闭），`agent_dispatch` 会自动续接同 `agent`、同 `cwd` 且角色/沙箱兼容的空闲插件会话。多轮返修复审、迭代编码或连续改图时，优先透传上一轮返回的 `session_id` 或保持**固定不变**的角色 `alias`（如 `codex-review`、`codex-impl`，**严禁**追加 `-r2` / `-v2` 等轮次后缀）；仅在切换完全无关的新任务、并发分片或需要对同一外部代理刚写的代码做独立洁净室审查时，显式传 `new_session: true`
+     - `alias`：同 Agent 多并发分角色时指定稳定角色别名（如 `codex-api`、`codex-review`）
+     - `new_session`：仅在需要强制新建独立对话（无关新需求 / 独立洁净室复审）时传 `true`
+     - `session_id` + `resume: true`：显式指定已有会话续聊（Codex 归档会话会自动尝试 `unarchive`）
      - `session_id` + `attach_hot: true`：热附着已打开的 Codex Desktop/TUI 或已装热扩展的 `pi` / `omp` TUI
      - `memory_limit_mb`：可选，为单个高内存子代理进程树设置内存硬上限（MB；0 表示沿用全局策略）
    - 需要打开或切换聚焦右侧 **Agent Bridge** 面板时，紧接着调用 `agent_open_board(session_key)`（`agent_dispatch` 本身不重复声明 UI 入口，避免菜单重项）。

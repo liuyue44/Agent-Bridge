@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -271,14 +272,15 @@ func RegisterBridgeTools(s *Server, hub *core.Hub, upd *updater.Manager) {
 	s.AddTool(&ToolDef{
 		Name:        "agent_dispatch",
 		Title:       "Dispatch External Agent Task",
-		Description: "Dispatch a task asynchronously to Codex, OMP, or Pi (supports new managed sessions, resuming historical sessions, hot-attaching active sessions, and running multiple concurrent sessions per agent). Follow up with agent_open_board to focus the right-side board.",
+		Description: "Dispatch a task asynchronously to Codex, OMP, or Pi. Automatically reuses an idle plugin-owned session in the same cwd within the short reuse window (default 30m) for follow-up rounds of the same job so the external agent keeps its loaded codebase context; pass session_id to target a specific session, or new_session=true for an unrelated task or clean-room review.",
 		InputSchema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
 				"agent":            map[string]any{"type": "string", "enum": []string{"codex", "omp", "pi"}},
 				"prompt":           map[string]any{"type": "string", "description": "Task instructions for the target agent."},
 				"session_id":       map[string]any{"type": "string", "description": "Optional existing session/thread ID to continue or hot-attach."},
-				"alias":            map[string]any{"type": "string", "description": "Optional short label to identify concurrent sessions of the same agent (e.g. codex-backend)."},
+				"alias":            map[string]any{"type": "string", "description": "Optional stable role label (e.g. codex-review, codex-impl). Keep the same alias across rounds of the same job instead of adding -r2/-v2 suffixes."},
+				"new_session":      map[string]any{"type": "boolean", "description": "Set true ONLY to force a brand-new conversation (unrelated topic, parallel clean-room second opinion, or fresh context)."},
 				"attach_hot":       map[string]any{"type": "boolean", "description": "Hot-attach to an already open Codex Desktop/TUI or Pi/OMP live extension session."},
 				"resume":           map[string]any{"type": "boolean", "description": "Resume an existing/unloaded thread when attaching or continuing."},
 				"deliver_as":       map[string]any{"type": "string", "enum": []string{"", "steer", "followUp"}},
@@ -302,6 +304,7 @@ func RegisterBridgeTools(s *Server, hub *core.Hub, upd *updater.Manager) {
 				Prompt          string         `json:"prompt"`
 				SessionID       string         `json:"session_id"`
 				Alias           string         `json:"alias"`
+				NewSession      bool           `json:"new_session"`
 				AttachHot       bool           `json:"attach_hot"`
 				Resume          bool           `json:"resume"`
 				DeliverAs       string         `json:"deliver_as"`
@@ -324,6 +327,7 @@ func RegisterBridgeTools(s *Server, hub *core.Hub, upd *updater.Manager) {
 				Agent:           in.Agent,
 				SessionID:       in.SessionID,
 				Alias:           in.Alias,
+				NewSession:      in.NewSession,
 				AttachHot:       in.AttachHot,
 				Resume:          in.Resume,
 				DeliverAs:       in.DeliverAs,
@@ -358,8 +362,12 @@ func RegisterBridgeTools(s *Server, hub *core.Hub, upd *updater.Manager) {
 				"sessionId":      task.SessionID,
 				"mode":           task.Mode,
 				"status":         task.Status,
+				"reusedSession":  task.ReusedSession,
 				"waitCommand":    waitCmd,
 				"waitTimeoutSec": waitTimeout,
+			}
+			if task.AutoReused {
+				payload["autoReused"] = true
 			}
 			if task.Alias != "" {
 				payload["alias"] = task.Alias
@@ -390,8 +398,14 @@ func RegisterBridgeTools(s *Server, hub *core.Hub, upd *updater.Manager) {
 			focusPayload := map[string]any{}
 			msg := "Agent Bridge board opened."
 			if in.SessionKey != "" {
-				focusPayload["focusSessionKey"] = in.SessionKey
-				msg = "Agent Bridge board focused: " + string(in.SessionKey)
+				resolvedKey := in.SessionKey
+				if agentPart, pendingTail, ok := strings.Cut(string(in.SessionKey), ":pending-"); ok && agentPart != "" && pendingTail != "" {
+					if t, exists := hub.Store.GetTask(pendingTail); exists && string(t.Agent) == agentPart && t.SessionKey != "" {
+						resolvedKey = t.SessionKey
+					}
+				}
+				focusPayload["focusSessionKey"] = resolvedKey
+				msg = "Agent Bridge board focused: " + string(resolvedKey)
 			}
 			return TextResult(msg, focusPayload), nil
 		},
@@ -610,6 +624,9 @@ func RegisterBridgeTools(s *Server, hub *core.Hub, upd *updater.Manager) {
 			if err := json.Unmarshal(raw, &req); err != nil {
 				return nil, err
 			}
+			if req.SessionID == "" && req.Alias == "" && !req.Resume && !req.AttachHot {
+				req.NewSession = true
+			}
 			task, err := hub.DispatchAsync(req)
 			if err != nil {
 				return nil, err
@@ -637,6 +654,7 @@ func RegisterBridgeTools(s *Server, hub *core.Hub, upd *updater.Manager) {
 				SoftWarnMB     int               `json:"softWarnMb"`
 				HardLimitMB    int               `json:"hardLimitMb"`
 				WaitTimeoutSec int               `json:"waitTimeoutSec"`
+				ReuseWindowSec int               `json:"reuseWindowSec"`
 			}
 			if err := json.Unmarshal(raw, &in); err != nil {
 				return nil, err
@@ -670,6 +688,7 @@ func RegisterBridgeTools(s *Server, hub *core.Hub, upd *updater.Manager) {
 					SoftWarnMB:     in.SoftWarnMB,
 					HardLimitMB:    in.HardLimitMB,
 					WaitTimeoutSec: in.WaitTimeoutSec,
+					ReuseWindowSec: in.ReuseWindowSec,
 				})
 				return TextResult("ok", map[string]any{"policy": pol}), nil
 			}

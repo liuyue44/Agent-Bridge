@@ -2,6 +2,20 @@
 
 本文件记录 **Antigravity Agent Bridge** 各版本的主要功能更新与问题修复。
 
+## v0.3.10 (2026-12-08)
+
+### 新增与调度优化
+- **短时同任务自动续接同一会话（避免重复扫描代码库）**：默认 30 分钟窗口内（可在看板「设置」调整或关闭），未显式传 `session_id` 时 `agent_dispatch` 会自动匹配并原子抢占同 `agent`、同 `cwd`、角色/沙箱/模型/生图域兼容的空闲插件会话继续对话（兼容 `-r2` / `-v2` 等轮次别名归一化与重启后状态恢复，且严格不触碰用户在 Codex Desktop / TUI 手动发起的原生对话）；新增 `new_session: true` 显式新建开关，并在 `AGENTS.md` / `SKILL.md` / 工具描述中同步规范多轮复用约束；目标会话文件若已被外部删除则自动无感回退新建会话。
+
+### 问题修复与体验完善
+- **安全清理历史旧版二进制与临时包**：更新完成及新版本启动时自动执行 `CleanupOldArtifacts`，仅在正式目标文件就位时清除已知插件路径的 `.old` / `.old.<数字>` 备份、超过 15 分钟的崩溃残留 `.update-*.tmp` 及顶层发布 `.zip` 包，保护并发更新与中断回滚安全。
+- **修复 `pending-` 会话迁移窗口失焦空屏**：`Store.MigrateSession` 在同一写锁内原子迁移会话与关联任务；`agent_open_board` 与前端 `applySnapshot` 同时校验 `agent` 与 `taskId` 并保持待定焦点直至真实会话落盘合并事件。
+- **修复 Windows PowerShell 未加引号路径去壳 & 全链路管道写保护**：精确识别首个 Windows 可执行文件边界（`.exe`/`.cmd`/`.bat`/`.com`/`.ps1`），支持含空格及 Unicode 路径与带值开关去壳且不误伤普通命令参数；管道只读判定拦截 `sort -ro` 等组合短选项、`sed` 写文件/执行脚本及 `awk` 重定向。
+- **加固流式 ANSI 过滤、进程退出排空与失败诊断**：`app-server` 在 `turn/completed` 后关闭 `stdin` 并持续排空 `stdout` + 限时退出，杜绝管道写满阻塞 `Wait()` 且保真外部 `ctx.Err()` 取消状态；`StripANSIStream` 使用定长状态哨兵消除超长 CSI / OSC 跨片泄漏或吞字；实时 `fileChange` 与历史 `apply_patch` 报错统一按 50/50 预算同时保留诊断与 Diff，且纯文本补丁错误推断仅作用于无显式退出码的补丁输出。
+- **对齐 Pi/OMP 进程池配置切换、历史回放与 `stderr` 诊断**：复用池内 `rpcSession` 时若 `sandbox`/`tools`/`model` 变更自动重拉带新参数的进程续接原会话；全失败路径统一附带末尾 4 KiB `stderr`。
+
+---
+
 ## v0.3.9 (2026-12-08)
 
 ### 界面与过程体验优化

@@ -67,3 +67,25 @@ func TestReadSessionHistoryAndCleanTitle(t *testing.T) {
 		t.Fatalf("unexpected session history: %+v err=%v", msgs, err)
 	}
 }
+
+func TestReadSessionHistoryToolsAndTailBuffer(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "tools.jsonl")
+	lines := `{"type":"message","timestamp":"2026-12-08T10:00:00Z","message":{"role":"assistant","content":[{"type":"toolCall","id":"tc-1","name":"bash","arguments":{"command":"/bin/zsh -lc \"rg -n foo src\""}}]}}` + "\n" +
+		`{"type":"message","timestamp":"2026-12-08T10:00:01Z","message":{"role":"toolResult","toolCallId":"tc-1","toolName":"bash","isError":true,"content":[{"type":"text","text":"\u001b[31merror: no match\u001b[0m"}]}}` + "\n"
+	_ = os.WriteFile(p, []byte(lines), 0o644)
+
+	msgs, err := readSessionHistory(context.Background(), p, 20)
+	if err != nil || len(msgs) != 1 {
+		t.Fatalf("expected 1 tool history entry, got %+v err=%v", msgs, err)
+	}
+	if msgs[0].ToolAction != "search" || msgs[0].ToolName != "search" || msgs[0].Command != "rg -n foo src" || msgs[0].Output != "error: no match" || !msgs[0].IsError {
+		t.Fatalf("unexpected pi tool history: %+v", msgs[0])
+	}
+
+	tb := newTailBuffer(8)
+	_, _ = tb.Write([]byte("abcdef"))
+	_, _ = tb.Write([]byte("123456"))
+	if got := tb.String(); got != "ef123456" {
+		t.Fatalf("tailBuffer expected ef123456, got %q", got)
+	}
+}

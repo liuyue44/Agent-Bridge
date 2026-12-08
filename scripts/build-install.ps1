@@ -84,16 +84,38 @@ if (-not $built) {
 if (-not $SkipInstall) {
     Write-Host "[3/3] Installing plugin to $PluginDest..."
     New-Item -ItemType Directory -Force -Path (Join-Path $PluginDest "bin") | Out-Null
-    Copy-Item -Recurse -Force (Join-Path $RepoRoot "plugin\*") $PluginDest
-    $destExe = Join-Path $PluginDest "bin\agent-bridge.exe"
-    Get-ChildItem -Path (Join-Path $PluginDest "bin") -Filter "agent-bridge.exe.old*" -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
-    if (Test-Path $destExe) {
-        $oldExe = "$destExe.old"
-        if (Test-Path $oldExe) {
-            $oldExe = "$destExe.old.$([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds())"
+    $lockPath = Join-Path $PluginDest ".update.lock"
+    $lockStream = [System.IO.FileStream]::new($lockPath, [System.IO.FileMode]::OpenOrCreate, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::ReadWrite)
+    $locked = $false
+    try {
+        $deadline = [DateTime]::UtcNow.AddSeconds(30)
+        while (-not $locked) {
+            try {
+                $lockStream.Lock(0, 1)
+                $locked = $true
+            } catch {
+                if ([DateTime]::UtcNow -ge $deadline) { throw "Timed out waiting for plugin .update.lock" }
+                Start-Sleep -Milliseconds 40
+            }
         }
-        Move-Item -Force $destExe $oldExe
+        Copy-Item -Recurse -Force (Join-Path $RepoRoot "plugin\*") $PluginDest
+        $destExe = Join-Path $PluginDest "bin\agent-bridge.exe"
+        if (Test-Path $destExe) {
+            $oldExe = "$destExe.old"
+            if (Test-Path $oldExe) {
+                $oldExe = "$destExe.old.$([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds())"
+            }
+            Move-Item -Force $destExe $oldExe
+        }
+        Copy-Item -Force $BinOut $destExe
+        if (Test-Path $destExe) {
+            Get-ChildItem -Path (Join-Path $PluginDest "bin") -File -ErrorAction SilentlyContinue |
+                Where-Object { $_.Name -match '^agent-bridge\.exe\.old(\.\d+)?$' } |
+                Remove-Item -Force -ErrorAction SilentlyContinue
+        }
+    } finally {
+        if ($locked) { $lockStream.Unlock(0, 1) }
+        $lockStream.Dispose()
     }
-    Copy-Item -Force $BinOut $destExe
     Write-Host "Installed Antigravity Agent Bridge to $PluginDest"
 }

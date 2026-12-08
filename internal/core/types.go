@@ -38,12 +38,16 @@ func MakeSessionKey(agent AgentKind, sessionID string) SessionKey {
 	return SessionKey(string(agent) + ":" + sessionID)
 }
 
-const DefaultWaitTimeoutSec = 1800
+const (
+	DefaultWaitTimeoutSec  = 1800
+	DefaultSessionReuseSec = 1800
+)
 
 type ResourcePolicy struct {
 	SoftWarnMB     int `json:"softWarnMb"`               // UI highlight threshold per session process tree (default 1536)
 	HardLimitMB    int `json:"hardLimitMb"`              // optional per-session process-tree memory cap (0 = monitor & tree-kill only)
 	WaitTimeoutSec int `json:"waitTimeoutSec,omitempty"` // default agent-bridge wait timeout in seconds (default 1800)
+	ReuseWindowSec int `json:"reuseWindowSec,omitempty"` // auto-reuse window in seconds for idle same-cwd sessions (default 1800; -1 = disabled)
 }
 
 type SubagentInfo struct {
@@ -73,6 +77,7 @@ type SessionInfo struct {
 	Cwd           string         `json:"cwd,omitempty"`
 	Model         string         `json:"model,omitempty"`
 	Thinking      string         `json:"thinking,omitempty"`
+	Sandbox       string         `json:"sandbox,omitempty"`
 	SessionFile   string         `json:"sessionFile,omitempty"`
 	Source        string         `json:"source,omitempty"`     // e.g. "vscode", "cli", "exec"
 	Originator    string         `json:"originator,omitempty"` // e.g. "codex_vscode", "Codex Desktop"
@@ -105,6 +110,9 @@ type DispatchRequest struct {
 	Agent           AgentKind `json:"agent"`
 	SessionID       string    `json:"sessionId,omitempty"`
 	Alias           string    `json:"alias,omitempty"`
+	NewSession      bool      `json:"newSession,omitempty"`
+	ReusedSession   bool      `json:"reusedSession,omitempty"`
+	AutoReused      bool      `json:"autoReused,omitempty"`
 	AttachHot       bool      `json:"attachHot,omitempty"`
 	Resume          bool      `json:"resume,omitempty"`
 	Prompt          string    `json:"prompt"`
@@ -137,6 +145,9 @@ type TaskRecord struct {
 	Status          TaskStatus  `json:"status"`
 	Result          string      `json:"result,omitempty"`
 	GeneratedImages []string    `json:"generatedImages,omitempty"`
+	IsImage         bool        `json:"isImage,omitempty"`
+	ReusedSession   bool        `json:"reusedSession,omitempty"`
+	AutoReused      bool        `json:"autoReused,omitempty"`
 	Error           string      `json:"error,omitempty"`
 	CreatedAt       time.Time   `json:"createdAt"`
 	UpdatedAt       time.Time   `json:"updatedAt"`

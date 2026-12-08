@@ -1,7 +1,7 @@
 {
   "name": "antigravity-agent-bridge",
   "displayName": "Antigravity Agent Bridge",
-  "version": "0.3.9",
+  "version": "0.3.10",
   "description": "Coordinate Codex, OMP, and Pi sessions from Antigravity with a live right-side collaboration board, multi-session concurrency, model selection, and zero-polling async wakeups.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [

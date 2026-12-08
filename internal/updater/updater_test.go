@@ -14,6 +14,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestCompareVersions(t *testing.T) {
@@ -281,5 +282,69 @@ func TestLinuxAssetMatchingAndExecutableBit(t *testing.T) {
 	}
 	if runtime.GOOS != "windows" && info.Mode().Perm()&0o111 == 0 {
 		t.Fatalf("expected executable bit on %s, got mode %o", binPath, info.Mode().Perm())
+	}
+}
+
+func TestCleanupOldArtifacts(t *testing.T) {
+	dir := t.TempDir()
+	binDir := filepath.Join(dir, "bin")
+	rulesDir := filepath.Join(dir, "rules")
+	notesDir := filepath.Join(dir, "custom")
+	for _, d := range []string{binDir, rulesDir, notesDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	staleTmp := filepath.Join(binDir, ".update-crashed.tmp")
+	keep := []string{
+		filepath.Join(dir, "plugin.json"),
+		filepath.Join(binDir, "agent-bridge.exe"),
+		filepath.Join(binDir, "agent-bridge.exe.old-notes"),
+		filepath.Join(binDir, "missing-target.exe.old"), // target absent -> preserve rollback backup
+		filepath.Join(rulesDir, "AGENTS.md"),
+		filepath.Join(rulesDir, "notes.md"),
+		filepath.Join(rulesDir, "notes.md.old"), // non-manifest user file -> must not be deleted
+		filepath.Join(rulesDir, "scaffold.old.md"),
+		filepath.Join(notesDir, "notes.old"),
+		filepath.Join(dir, "antigravity-agent-bridge-custom-notes-windows-amd64.zip"), // non-semver zip -> keep
+	}
+	stale := []string{
+		filepath.Join(binDir, "agent-bridge.exe.old"),
+		filepath.Join(binDir, "agent-bridge.exe.old.1796704492342543200"),
+		staleTmp, // orphaned staging file cleaned safely under exclusive .update.lock
+		filepath.Join(rulesDir, "AGENTS.md.old"),
+		filepath.Join(dir, "antigravity-agent-bridge-v0.3.8-windows-amd64.zip"),
+	}
+	for _, p := range append(keep, stale...) {
+		if err := os.WriteFile(p, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// While an update holds .update.lock, non-blocking CleanupOldArtifacts must skip untouched.
+	lockCtx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	release, acquired, err := acquireDirLock(lockCtx, dir, true)
+	if err != nil || !acquired {
+		t.Fatalf("acquireDirLock failed: acquired=%v err=%v", acquired, err)
+	}
+	CleanupOldArtifacts(dir)
+	if _, statErr := os.Stat(staleTmp); statErr != nil {
+		release()
+		t.Fatalf("expected CleanupOldArtifacts to skip while .update.lock is held, err=%v", statErr)
+	}
+	release()
+
+	CleanupOldArtifacts(dir)
+
+	for _, p := range keep {
+		if _, err := os.Stat(p); err != nil {
+			t.Fatalf("expected kept file %s to remain, err=%v", p, err)
+		}
+	}
+	for _, p := range stale {
+		if _, err := os.Stat(p); !os.IsNotExist(err) {
+			t.Fatalf("expected stale artifact %s to be deleted, err=%v", p, err)
+		}
 	}
 }

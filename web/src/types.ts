@@ -6,6 +6,7 @@ export interface ResourcePolicy {
   softWarnMb: number;
   hardLimitMb: number;
   waitTimeoutSec?: number;
+  reuseWindowSec?: number;
 }
 
 export interface SubagentInfo {
@@ -58,6 +59,8 @@ export interface TaskRecord {
   status: TaskStatus;
   result?: string;
   generatedImages?: string[];
+  reusedSession?: boolean;
+  autoReused?: boolean;
   error?: string;
   createdAt: string;
   updatedAt: string;

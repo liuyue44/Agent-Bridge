@@ -42,6 +42,7 @@ type Adapter struct {
 
 	mu         sync.Mutex
 	pool       map[string]*rpcSession // sessionID -> active managed rpcSession
+	sessLocks  map[string]*sync.Mutex // sessionID -> serializes acquire/replace per session
 	fileCache  map[string]string      // sessionID -> .jsonl path
 	reaperStop chan struct{}
 	closeOnce  sync.Once
@@ -58,6 +59,7 @@ func New(profile Profile, hot core.HotBridge) *Adapter {
 		profile:    profile,
 		hot:        hot,
 		pool:       make(map[string]*rpcSession),
+		sessLocks:  make(map[string]*sync.Mutex),
 		fileCache:  make(map[string]string),
 		reaperStop: make(chan struct{}),
 	}
@@ -208,9 +210,9 @@ func (a *Adapter) DiscoverSessions(ctx context.Context, limit int) ([]core.Sessi
 }
 
 func (a *Adapter) LoadHistory(ctx context.Context, sessionID string, limit int) ([]core.HistoryMessage, error) {
-	target := a.resolveSessionTarget(ctx, sessionID)
-	if !strings.HasSuffix(target, ".jsonl") {
-		return nil, nil
+	target, found, err := a.resolveSessionTarget(ctx, sessionID)
+	if err != nil || !found || !strings.HasSuffix(target, ".jsonl") {
+		return nil, err
 	}
 	return readSessionHistory(ctx, target, limit)
 }
@@ -227,7 +229,7 @@ func (a *Adapter) Dispatch(ctx context.Context, req core.DispatchRequest, emit c
 		}
 	}
 
-	sess, err := a.acquireSession(ctx, req)
+	sess, fellBackNew, err := a.acquireSession(ctx, req)
 	if err != nil {
 		return req.SessionID, "", err
 	}
@@ -236,57 +238,137 @@ func (a *Adapter) Dispatch(ctx context.Context, req core.DispatchRequest, emit c
 		realID = req.SessionID
 	}
 	if realID != "" && emit != nil {
-		emit(core.Event{Kind: core.EventSessionUpdate, SessionID: realID})
+		var meta map[string]any
+		if fellBackNew {
+			meta = map[string]any{"fallbackNew": true}
+		}
+		emit(core.Event{Kind: core.EventSessionUpdate, SessionID: realID, Meta: meta})
 	}
 
 	text, err := sess.RunTurn(ctx, req.Prompt, req.DeliverAs, emit)
 	return sess.ID(), text, err
 }
 
-func (a *Adapter) acquireSession(ctx context.Context, req core.DispatchRequest) (*rpcSession, error) {
+func (a *Adapter) lockSession(sessionID string) func() {
+	a.mu.Lock()
+	m := a.sessLocks[sessionID]
+	if m == nil {
+		m = &sync.Mutex{}
+		a.sessLocks[sessionID] = m
+	}
+	a.mu.Unlock()
+	m.Lock()
+	return m.Unlock
+}
+
+func cleanConfigCwd(cwd string) string {
+	cwd = strings.TrimSpace(cwd)
+	if cwd == "" {
+		return ""
+	}
+	cleaned := filepath.Clean(cwd)
+	if runtime.GOOS == "windows" {
+		return strings.ToLower(cleaned)
+	}
+	return cleaned
+}
+
+func (a *Adapter) acquireSession(ctx context.Context, req core.DispatchRequest) (*rpcSession, bool, error) {
+	normSandbox := strings.ToLower(strings.TrimSpace(req.Sandbox))
+	if normSandbox == "" {
+		normSandbox = "read-only"
+	}
+	wantCfg := rpcLaunchConfig{
+		sandbox:    normSandbox,
+		toolsKey:   strings.Join(req.Tools, ","),
+		model:      strings.TrimSpace(req.Model),
+		reasoning:  strings.TrimSpace(req.ReasoningEffort),
+		cwd:        cleanConfigCwd(req.Cwd),
+		memLimitMB: req.MemoryLimitMB,
+	}
+
 	if req.SessionID != "" {
+		unlock := a.lockSession(req.SessionID)
+		defer unlock()
+
 		a.mu.Lock()
 		existing := a.pool[req.SessionID]
 		a.mu.Unlock()
+
 		if existing != nil && existing.touch() {
-			return existing, nil
+			if existing.cfg.compatibleWith(wantCfg) {
+				return existing, false, nil
+			}
+			if existing.hasActiveTurn() {
+				return nil, false, fmt.Errorf("%s session %s is currently busy with a different sandbox/model configuration", a.profile.Kind, req.SessionID)
+			}
+			a.mu.Lock()
+			if a.pool[req.SessionID] == existing {
+				delete(a.pool, req.SessionID)
+			}
+			a.mu.Unlock()
+			_ = existing.Close()
 		}
 	}
 
 	bin, err := resolveBinary(a.profile.BinaryNames, a.profile.ExtraPaths)
 	if err != nil {
-		return nil, fmt.Errorf("%s CLI not found: %w", a.profile.Kind, err)
+		return nil, false, fmt.Errorf("%s CLI not found: %w", a.profile.Kind, err)
 	}
 
-	args := []string{"--mode", "rpc"}
-	if req.SessionID != "" {
-		target := a.resolveSessionTarget(ctx, req.SessionID)
-		args = append(args, a.profile.ResumeFlag, target)
+	buildArgs := func(resumeTarget string) []string {
+		args := []string{"--mode", "rpc"}
+		if resumeTarget != "" {
+			args = append(args, a.profile.ResumeFlag, resumeTarget)
+		}
+		if req.Model != "" {
+			args = append(args, "--model", req.Model)
+		}
+		if req.ReasoningEffort != "" {
+			args = append(args, "--thinking", req.ReasoningEffort)
+		}
+		if len(req.Tools) > 0 {
+			args = append(args, "--tools", strings.Join(req.Tools, ","))
+		} else if normSandbox == "read-only" && a.profile.ReadOnlyTools != "" {
+			args = append(args, "--tools", a.profile.ReadOnlyTools)
+		}
+		if a.profile.SupportsAutoApprove {
+			switch normSandbox {
+			case "danger-full-access":
+				args = append(args, "--approval-mode", "yolo")
+			case "workspace-write":
+				args = append(args, "--approval-mode", "write")
+			}
+		}
+		return args
 	}
-	if req.Model != "" {
-		args = append(args, "--model", req.Model)
-	}
-	if req.ReasoningEffort != "" {
-		args = append(args, "--thinking", req.ReasoningEffort)
-	}
-	if len(req.Tools) > 0 {
-		args = append(args, "--tools", strings.Join(req.Tools, ","))
-	} else if req.Sandbox == "read-only" && a.profile.ReadOnlyTools != "" {
-		args = append(args, "--tools", a.profile.ReadOnlyTools)
-	}
-	if a.profile.SupportsAutoApprove {
-		switch req.Sandbox {
-		case "danger-full-access":
-			args = append(args, "--approval-mode", "yolo")
-		case "workspace-write":
-			args = append(args, "--approval-mode", "write")
+
+	knownSessID := req.SessionID
+	resumeTarget := ""
+	fellBackNew := false
+	if knownSessID != "" {
+		target, found, resolveErr := a.resolveSessionTarget(ctx, knownSessID)
+		if resolveErr != nil {
+			return nil, false, resolveErr
+		}
+		if !found && req.AutoReused && ctx.Err() == nil {
+			knownSessID = ""
+			fellBackNew = true
+		} else {
+			resumeTarget = target
 		}
 	}
 
-	sess, err := startRPCSession(ctx, bin, args, req.Cwd, req.SessionID, req.MemoryLimitMB)
-	if err != nil {
-		return nil, err
+	sess, err := startRPCSession(ctx, bin, buildArgs(resumeTarget), req.Cwd, knownSessID, req.MemoryLimitMB)
+	if err != nil && resumeTarget != "" && req.AutoReused && ctx.Err() == nil && isMissingSessionFileError(err) {
+		knownSessID = ""
+		fellBackNew = true
+		sess, err = startRPCSession(ctx, bin, buildArgs(""), req.Cwd, "", req.MemoryLimitMB)
 	}
+	if err != nil {
+		return nil, false, err
+	}
+	sess.cfg = wantCfg
 	id := sess.ID()
 	if id == "" {
 		id = req.TaskID
@@ -298,26 +380,49 @@ func (a *Adapter) acquireSession(ctx context.Context, req core.DispatchRequest) 
 		a.fileCache[id] = sess.sessFile
 	}
 	a.mu.Unlock()
-	return sess, nil
+	return sess, fellBackNew, nil
+}
+
+func isMissingSessionFileError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		return true
+	}
+	lower := strings.ToLower(err.Error())
+	for _, kw := range []string{"enoent", "no such file", "session not found", "session file not found"} {
+		if strings.Contains(lower, kw) {
+			return true
+		}
+	}
+	return false
 }
 
 // resolveSessionTarget prefers the exact .jsonl path when resuming a historical session ID
 // so cross-directory resumes continue in-place instead of triggering a fork.
-func (a *Adapter) resolveSessionTarget(ctx context.Context, idOrPath string) string {
+func (a *Adapter) resolveSessionTarget(ctx context.Context, idOrPath string) (string, bool, error) {
 	if strings.HasSuffix(idOrPath, ".jsonl") {
-		return idOrPath
+		_, err := os.Stat(idOrPath)
+		if err == nil {
+			return idOrPath, true, nil
+		}
+		if errors.Is(err, os.ErrNotExist) {
+			return idOrPath, false, nil
+		}
+		return idOrPath, false, err
 	}
 	a.mu.Lock()
 	cached := a.fileCache[idOrPath]
 	a.mu.Unlock()
 	if cached != "" {
 		if _, err := os.Stat(cached); err == nil {
-			return cached
+			return cached, true, nil
 		}
 	}
-	sessions, err := discoverSessionFiles(ctx, a.profile.SessionsDir, a.profile.Kind, 200)
+	sessions, err := discoverSessionFiles(ctx, a.profile.SessionsDir, a.profile.Kind, 0)
 	if err != nil {
-		return idOrPath
+		return idOrPath, false, err
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -326,10 +431,10 @@ func (a *Adapter) resolveSessionTarget(ctx context.Context, idOrPath string) str
 			a.fileCache[s.SessionID] = s.SessionFile
 		}
 		if s.SessionID == idOrPath && s.SessionFile != "" {
-			return s.SessionFile
+			return s.SessionFile, true, nil
 		}
 	}
-	return idOrPath
+	return idOrPath, false, nil
 }
 
 func (a *Adapter) Control(ctx context.Context, sessionID string, act core.ControlAction) error {
@@ -466,8 +571,8 @@ func (a *Adapter) DeleteSession(ctx context.Context, sessionID string, sessionFi
 		target = cached
 	}
 	if target == "" && !strings.HasPrefix(sessionID, "pending-") {
-		resolved := a.resolveSessionTarget(ctx, sessionID)
-		if resolved != sessionID {
+		resolved, found, _ := a.resolveSessionTarget(ctx, sessionID)
+		if found && resolved != sessionID {
 			target = resolved
 		}
 	}

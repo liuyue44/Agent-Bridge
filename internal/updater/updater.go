@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -328,6 +329,7 @@ func applyWithCheck(ctx context.Context, opts Options, force bool) (*ApplyResult
 		return nil, checkRes, err
 	}
 	if !checkRes.HasUpdate && !force {
+		CleanupOldArtifacts(pluginDir)
 		return &ApplyResult{
 			Updated:     false,
 			FromVersion: checkRes.CurrentVersion,
@@ -367,9 +369,16 @@ func applyWithCheck(ctx context.Context, opts Options, force bool) (*ApplyResult
 		return nil, checkRes, fmt.Errorf("sha256 mismatch for %s: got %s, want %s", checkRes.AssetName, actualSHA, expectedSHA)
 	}
 
+	releaseLock, _, lockErr := acquireDirLock(ctx, pluginDir, true)
+	if lockErr != nil {
+		return nil, checkRes, fmt.Errorf("acquire plugin update lock: %w", lockErr)
+	}
+	defer releaseLock()
+
 	if err := extractPluginZip(zipPath, pluginDir); err != nil {
 		return nil, checkRes, fmt.Errorf("install archive to %s: %w", pluginDir, err)
 	}
+	cleanupOldArtifactsLocked(pluginDir)
 
 	return &ApplyResult{
 		Updated:         true,
@@ -512,12 +521,13 @@ func extractPluginZip(zipPath, pluginDir string) error {
 	}
 	destPrefix := absDest + string(filepath.Separator)
 
+	var extractedRelPaths []string
 	for _, f := range zr.File {
 		rel := filepath.Clean(strings.ReplaceAll(f.Name, "\\", "/"))
 		if rel == "." || rel == "" {
 			continue
 		}
-		if filepath.IsAbs(rel) || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		if filepath.IsAbs(rel) || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || strings.HasPrefix(filepath.Base(rel), ".") {
 			return fmt.Errorf("unsafe archive path: %s", f.Name)
 		}
 		target := filepath.Join(absDest, rel)
@@ -536,7 +546,9 @@ func extractPluginZip(zipPath, pluginDir string) error {
 		if err := extractSingleFile(f, rel, target); err != nil {
 			return err
 		}
+		extractedRelPaths = append(extractedRelPaths, filepath.ToSlash(rel))
 	}
+	writeInstalledManifest(absDest, extractedRelPaths)
 	return nil
 }
 
@@ -608,7 +620,6 @@ func replaceFileAtomic(tmpPath, target string) error {
 		cleanupStaleBackups(target)
 		return nil
 	}
-	cleanupStaleBackups(target)
 	oldPath := target + ".old"
 	if err := os.Rename(target, oldPath); err != nil && !errors.Is(err, os.ErrNotExist) {
 		oldPath = fmt.Sprintf("%s.old.%d", target, time.Now().UnixNano())
@@ -621,13 +632,221 @@ func replaceFileAtomic(tmpPath, target string) error {
 		_ = os.Rename(oldPath, target)
 		return err
 	}
+	cleanupStaleBackups(target)
 	return nil
 }
 
 func cleanupStaleBackups(target string) {
-	if matches, err := filepath.Glob(target + ".old*"); err == nil {
-		for _, m := range matches {
-			_ = os.Remove(m)
+	dir := filepath.Dir(target)
+	base := filepath.Base(target)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		orig, ok := parseBackupTargetName(e.Name())
+		if ok && sameArtifactBaseName(orig, base) {
+			_ = os.Remove(filepath.Join(dir, e.Name()))
 		}
 	}
+}
+
+const manifestFileName = ".bridge-manifest.json"
+
+func writeInstalledManifest(pluginDir string, relPaths []string) {
+	if len(relPaths) == 0 {
+		return
+	}
+	seen := make(map[string]bool, len(relPaths))
+	merged := make([]string, 0, len(relPaths))
+	for _, p := range loadInstalledManifest(pluginDir) {
+		lp := strings.ToLower(p)
+		if !seen[lp] {
+			seen[lp] = true
+			merged = append(merged, p)
+		}
+	}
+	for _, p := range relPaths {
+		p = filepath.ToSlash(filepath.Clean(p))
+		lp := strings.ToLower(p)
+		if !seen[lp] {
+			seen[lp] = true
+			merged = append(merged, p)
+		}
+	}
+	b, err := json.Marshal(merged)
+	if err != nil {
+		return
+	}
+	_ = os.WriteFile(filepath.Join(pluginDir, manifestFileName), b, 0o644)
+}
+
+func loadInstalledManifest(pluginDir string) []string {
+	raw, err := os.ReadFile(filepath.Join(pluginDir, manifestFileName))
+	if err != nil {
+		return nil
+	}
+	var list []string
+	if json.Unmarshal(raw, &list) != nil {
+		return nil
+	}
+	return list
+}
+
+func managedPluginTargets(pluginDir string) map[string]bool {
+	known := map[string]bool{
+		"plugin.json":                   true,
+		"mcp_config.json":               true,
+		"bin/agent-bridge":              true,
+		"bin/agent-bridge.exe":          true,
+		"rules/agents.md":               true,
+		"skills/agent-bridge/skill.md":  true,
+	}
+	for _, rel := range loadInstalledManifest(pluginDir) {
+		norm := strings.ToLower(filepath.ToSlash(filepath.Clean(rel)))
+		if norm != "" && norm != "." {
+			known[norm] = true
+		}
+	}
+	return known
+}
+
+// CleanupOldArtifacts acquires a non-blocking cross-process lock on pluginDir
+// (skipping immediately if another process is actively updating or installing)
+// and deletes unlocked hot-swap backups, orphaned staging files, and stray release zips.
+func CleanupOldArtifacts(pluginDir string) {
+	pluginDir = strings.TrimSpace(pluginDir)
+	if pluginDir == "" {
+		return
+	}
+	releaseLock, acquired, err := acquireDirLock(context.Background(), pluginDir, false)
+	if err != nil || !acquired {
+		return
+	}
+	defer releaseLock()
+	cleanupOldArtifactsLocked(pluginDir)
+}
+
+func cleanupOldArtifactsLocked(pluginDir string) {
+	cleanRoot := filepath.Clean(pluginDir)
+	knownTargets := managedPluginTargets(cleanRoot)
+	_ = filepath.WalkDir(cleanRoot, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		name := d.Name()
+		lower := strings.ToLower(name)
+
+		if origName, ok := parseBackupTargetName(name); ok {
+			targetPath := filepath.Join(filepath.Dir(path), origName)
+			relTarget, relErr := filepath.Rel(cleanRoot, targetPath)
+			if relErr != nil {
+				return nil
+			}
+			normRel := strings.ToLower(filepath.ToSlash(filepath.Clean(relTarget)))
+			if !knownTargets[normRel] {
+				return nil
+			}
+			// Never delete a backup if the live target is missing (protects rollback backups).
+			if st, statErr := os.Stat(targetPath); statErr == nil && !st.IsDir() {
+				_ = os.Remove(path)
+			}
+			return nil
+		}
+
+		// Safe under exclusive .update.lock: no concurrent Apply can own a .update-*.tmp file.
+		if strings.HasPrefix(lower, ".update-") && strings.HasSuffix(lower, ".tmp") {
+			_ = os.Remove(path)
+			return nil
+		}
+
+		if filepath.Clean(filepath.Dir(path)) == cleanRoot && isReleaseArchiveName(lower) {
+			_ = os.Remove(path)
+		}
+		return nil
+	})
+}
+
+func sameArtifactBaseName(a, b string) bool {
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(a, b)
+	}
+	return a == b
+}
+
+func parseBackupTargetName(name string) (orig string, ok bool) {
+	lower := strings.ToLower(name)
+	if strings.HasSuffix(lower, ".old") {
+		base := name[:len(name)-len(".old")]
+		return base, base != ""
+	}
+	idx := strings.LastIndex(lower, ".old.")
+	if idx <= 0 {
+		return "", false
+	}
+	suffix := lower[idx+len(".old."):]
+	if len(suffix) == 0 {
+		return "", false
+	}
+	for i := 0; i < len(suffix); i++ {
+		if suffix[i] < '0' || suffix[i] > '9' {
+			return "", false
+		}
+	}
+	return name[:idx], true
+}
+
+func isReleaseArchiveName(lower string) bool {
+	const prefix = "antigravity-agent-bridge-"
+	if !strings.HasPrefix(lower, prefix) || !strings.HasSuffix(lower, ".zip") {
+		return false
+	}
+	for _, suffix := range []string{
+		"-windows-amd64.zip",
+		"-windows-arm64.zip",
+		"-darwin-arm64.zip",
+		"-darwin-amd64.zip",
+		"-linux-amd64.zip",
+		"-linux-arm64.zip",
+	} {
+		if strings.HasSuffix(lower, suffix) {
+			ver := strings.TrimPrefix(strings.TrimSuffix(lower, suffix), prefix)
+			ver = strings.TrimPrefix(ver, "v")
+			return isStrictSemver(ver)
+		}
+	}
+	return false
+}
+
+func isStrictSemver(v string) bool {
+	coreVer, pre, hasPre := strings.Cut(v, "-")
+	parts := strings.Split(coreVer, ".")
+	if len(parts) != 3 {
+		return false
+	}
+	for _, p := range parts {
+		if len(p) == 0 {
+			return false
+		}
+		for i := 0; i < len(p); i++ {
+			if p[i] < '0' || p[i] > '9' {
+				return false
+			}
+		}
+	}
+	if hasPre {
+		if len(pre) == 0 {
+			return false
+		}
+		for i := 0; i < len(pre); i++ {
+			c := pre[i]
+			if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || c == '.') {
+				return false
+			}
+		}
+	}
+	return true
 }

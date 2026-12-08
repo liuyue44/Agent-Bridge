@@ -923,12 +923,22 @@ func readRolloutHistory(ctx context.Context, path string, limit int) ([]core.His
 					case "function_call_output", "custom_tool_call_output":
 						if p.CallID != "" {
 							if idx, ok := toolIdxByCallID[p.CallID]; ok && idx >= 0 && idx < len(msgs) {
-								out, isErr := core.CleanRolloutToolOutput(p.Output, maxToolOut)
+								out, isErr := core.CleanRolloutToolOutputForTool(msgs[idx].ToolName, p.Output, maxToolOut)
 								if isErr {
 									msgs[idx].IsError = true
 								}
-								if out != "" && msgs[idx].Output == "" {
-									msgs[idx].Output = out
+								if out != "" {
+									if msgs[idx].Output == "" {
+										msgs[idx].Output = out
+									} else if isErr || msgs[idx].ToolAction != "edit" {
+										errPart := core.TruncateUTF8(out, maxToolOut/2)
+										diffBudget := maxToolOut - len(errPart) - 2
+										if diffBudget < 256 {
+											diffBudget = maxToolOut / 2
+										}
+										diffPart := core.TruncateUTF8(msgs[idx].Output, diffBudget)
+										msgs[idx].Output = core.TruncateUTF8(errPart+"\n\n"+diffPart, maxToolOut)
+									}
 								}
 							}
 						}

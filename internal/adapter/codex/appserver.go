@@ -13,14 +13,33 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/antigravity/agent-bridge/internal/core"
 	"github.com/antigravity/agent-bridge/internal/envpath"
 	"github.com/antigravity/agent-bridge/internal/proclimit"
 )
 
-const bridgeClientVersion = "0.3.9"
+const bridgeClientVersion = "0.3.10"
+
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
 
 type appRPCMsg struct {
 	JSONRPC string          `json:"jsonrpc,omitempty"`
@@ -58,6 +77,7 @@ func (a *Adapter) dispatchManagedAppServer(ctx context.Context, bin string, req 
 	defer a.untrack(trackKey, cancel)
 
 	cmd := exec.CommandContext(runCtx, bin, "app-server")
+	cmd.WaitDelay = 2 * time.Second
 	proclimit.ConfigureCmd(cmd)
 	if env := envpath.EnvWithPrependDir(bin); env != nil {
 		cmd.Env = env
@@ -73,7 +93,7 @@ func (a *Adapter) dispatchManagedAppServer(ctx context.Context, bin string, req 
 	if err != nil {
 		return req.SessionID, "", err
 	}
-	var stderr bytes.Buffer
+	var stderr syncBuffer
 	cmd.Stderr = &stderr
 
 	if err := cmd.Start(); err != nil {
@@ -87,6 +107,18 @@ func (a *Adapter) dispatchManagedAppServer(ctx context.Context, bin string, req 
 			a.untrackGuard(trackKey)
 			_ = guard.Close()
 		}()
+	}
+
+	var killOnce sync.Once
+	killTree := func() {
+		killOnce.Do(func() {
+			cancel()
+			_ = stdin.Close()
+			if guard != nil {
+				_ = guard.Close()
+			}
+			_ = stdout.Close()
+		})
 	}
 
 	rekey := func(newID string) {
@@ -166,12 +198,10 @@ func (a *Adapter) dispatchManagedAppServer(ctx context.Context, bin string, req 
 	}
 
 	failEarly := func(sid string, rpcErr error) (string, string, error) {
-		wasCanceled := runCtx.Err()
-		cancel()
-		_ = stdin.Close()
+		killTree()
 		_ = cmd.Wait()
-		if wasCanceled != nil {
-			return sid, "", wasCanceled
+		if err := ctx.Err(); err != nil {
+			return sid, "", err
 		}
 		return sid, "", rpcErr
 	}
@@ -194,6 +224,7 @@ func (a *Adapter) dispatchManagedAppServer(ctx context.Context, bin string, req 
 		sandbox = "read-only"
 	}
 	sessID := req.SessionID
+	fellBackNew := false
 	if sessID != "" {
 		resumeParams := map[string]any{
 			"threadId":       sessID,
@@ -213,10 +244,17 @@ func (a *Adapter) dispatchManagedAppServer(ctx context.Context, bin string, req 
 				}
 			}
 			if err != nil {
-				return failEarly(sessID, err)
+				if req.AutoReused && ctx.Err() == nil && isMissingCodexThreadError(err) {
+					// Auto-reused session was deleted or unreadable on disk; transparently start a fresh thread.
+					sessID = ""
+					fellBackNew = true
+				} else {
+					return failEarly(sessID, err)
+				}
 			}
 		}
-	} else {
+	}
+	if sessID == "" {
 		startParams := map[string]any{
 			"approvalPolicy": "never",
 			"sandbox":        sandbox,
@@ -242,7 +280,11 @@ func (a *Adapter) dispatchManagedAppServer(ctx context.Context, bin string, req 
 		sessID = started.Thread.ID
 		rekey(sessID)
 		if emit != nil {
-			emit(core.Event{Kind: core.EventSessionUpdate, SessionID: sessID})
+			var meta map[string]any
+			if fellBackNew {
+				meta = map[string]any{"fallbackNew": true}
+			}
+			emit(core.Event{Kind: core.EventSessionUpdate, SessionID: sessID, Meta: meta})
 		}
 		beforeImgs = snapshotGeneratedImages(home, sessID)
 	}
@@ -296,33 +338,116 @@ func (a *Adapter) dispatchManagedAppServer(ctx context.Context, bin string, req 
 	_ = json.Unmarshal(turnRaw, &turnResp)
 	targetTurnID := turnResp.Turn.ID
 
-	// 4. Stream notifications until turn/completed
+	// 4. Stream notifications until turn/completed (single-goroutine select with 120ms output flush timer)
 	st := newAppStreamState()
 	turnCompleted := false
 
-	for scanner.Scan() {
-		line := bytes.TrimSpace(scanner.Bytes())
-		if len(line) == 0 {
-			continue
+	linesCh := make(chan []byte, 32)
+	stopScan := make(chan struct{})
+	scanDone := make(chan struct{})
+	var scanErr error
+	go func() {
+		defer close(scanDone)
+		stopped := false
+		for scanner.Scan() {
+			raw := bytes.TrimSpace(scanner.Bytes())
+			if len(raw) == 0 {
+				continue
+			}
+			cp := append([]byte(nil), raw...)
+			select {
+			case linesCh <- cp:
+			case <-stopScan:
+				stopped = true
+			case <-runCtx.Done():
+				stopped = true
+			}
+			if stopped {
+				break
+			}
 		}
-		var msg appRPCMsg
-		if json.Unmarshal(line, &msg) != nil {
-			continue
+		close(linesCh)
+		if !stopped {
+			scanErr = scanner.Err()
 		}
-		if len(msg.ID) > 0 && msg.Method != "" {
-			replyDecline(msg.ID)
-			continue
+		// Drain any trailing stdout notifications after turn/completed so the child
+		// process never blocks on a full stdout pipe while exiting after stdin EOF.
+		_, _ = io.Copy(io.Discard, stdout)
+	}()
+
+	var flushTimer *time.Timer
+	var flushCh <-chan time.Time
+	armFlush := func() {
+		if !st.hasPendingOutput() {
+			if flushTimer != nil {
+				if !flushTimer.Stop() {
+					select {
+					case <-flushTimer.C:
+					default:
+					}
+				}
+				flushCh = nil
+			}
+			return
 		}
-		done := handleAppServerNotification(msg.Method, msg.Params, sessID, targetTurnID, emit, st)
-		if done {
-			turnCompleted = true
-			break
+		if flushCh != nil {
+			return
+		}
+		if flushTimer == nil {
+			flushTimer = time.NewTimer(appOutputFlushEvery)
+		} else {
+			flushTimer.Reset(appOutputFlushEvery)
+		}
+		flushCh = flushTimer.C
+	}
+	defer func() {
+		if flushTimer != nil {
+			flushTimer.Stop()
+		}
+	}()
+
+streamLoop:
+	for {
+		select {
+		case line, ok := <-linesCh:
+			if !ok {
+				break streamLoop
+			}
+			var msg appRPCMsg
+			if json.Unmarshal(line, &msg) != nil {
+				continue
+			}
+			if len(msg.ID) > 0 && msg.Method != "" {
+				replyDecline(msg.ID)
+				continue
+			}
+			done := handleAppServerNotification(msg.Method, msg.Params, sessID, targetTurnID, emit, st)
+			armFlush()
+			if done {
+				turnCompleted = true
+				break streamLoop
+			}
+		case <-flushCh:
+			flushCh = nil
+			st.flushPendingOutput(sessID, emit)
+		case <-runCtx.Done():
+			break streamLoop
 		}
 	}
 	st.flushPendingOutput(sessID, emit)
-
+	close(stopScan)
 	_ = stdin.Close()
+	if !turnCompleted {
+		// Terminate the entire process tree & close pipes promptly if canceled or if scanner
+		// aborted early (e.g. oversized line > 8 MiB) so cmd.Wait() never blocks.
+		killTree()
+	} else {
+		exitTimer := time.AfterFunc(2*time.Second, killTree)
+		defer exitTimer.Stop()
+	}
+
 	waitErr := cmd.Wait()
+	<-scanDone
 
 	lastMsg := st.lastMsg
 	if lastMsg == "" && st.deltaBuf.Len() > 0 {
@@ -334,13 +459,16 @@ func (a *Adapter) dispatchManagedAppServer(ctx context.Context, bin string, req 
 		emit(core.Event{Kind: core.EventSessionUpdate, SessionID: sessID, Images: collected})
 	}
 
-	if runCtx.Err() != nil {
-		return sessID, lastMsg, runCtx.Err()
+	if err := ctx.Err(); err != nil {
+		return sessID, lastMsg, err
 	}
 	if st.streamErr != nil {
 		return sessID, lastMsg, st.streamErr
 	}
-	if waitErr != nil && (!turnCompleted || lastMsg == "") {
+	if scanErr != nil && !turnCompleted {
+		return sessID, lastMsg, fmt.Errorf("codex app-server stream error: %w", scanErr)
+	}
+	if waitErr != nil && !turnCompleted {
 		errTxt := strings.TrimSpace(stderr.String())
 		if errTxt == "" {
 			errTxt = waitErr.Error()
@@ -351,6 +479,28 @@ func (a *Adapter) dispatchManagedAppServer(ctx context.Context, bin string, req 
 		return sessID, lastMsg, errors.New("codex app-server exited before turn completed")
 	}
 	return sessID, lastMsg, nil
+}
+
+func isMissingCodexThreadError(err error) bool {
+	if err == nil {
+		return false
+	}
+	lower := strings.ToLower(err.Error())
+	for _, kw := range []string{
+		"thread not found",
+		"rollout not found",
+		"no rollout",
+		"does not exist",
+		"missing thread",
+		"unknown thread",
+		"no such file",
+		"enoent",
+	} {
+		if strings.Contains(lower, kw) {
+			return true
+		}
+	}
+	return false
 }
 
 const (
@@ -368,6 +518,8 @@ type appStreamState struct {
 	sawPlanDelta      map[string]bool
 	outBytes          map[string]int
 	outTruncated      map[string]bool
+	ansiCarry         map[string]string
+	streamedTail      map[string]string
 	pendingOutItemID  string
 	pendingOutBuf     strings.Builder
 	lastOutFlush      time.Time
@@ -379,7 +531,13 @@ func newAppStreamState() *appStreamState {
 		sawPlanDelta:      make(map[string]bool),
 		outBytes:          make(map[string]int),
 		outTruncated:      make(map[string]bool),
+		ansiCarry:         make(map[string]string),
+		streamedTail:      make(map[string]string),
 	}
+}
+
+func (st *appStreamState) hasPendingOutput() bool {
+	return st.pendingOutItemID != "" && st.pendingOutBuf.Len() > 0
 }
 
 func (st *appStreamState) appendToolOutput(itemID, delta, sessID string, emit core.EmitFunc) {
@@ -389,11 +547,17 @@ func (st *appStreamState) appendToolOutput(itemID, delta, sessID string, emit co
 	if st.pendingOutItemID != "" && st.pendingOutItemID != itemID {
 		st.flushPendingOutput(sessID, emit)
 	}
-	if st.outTruncated[itemID] {
+	carry := st.ansiCarry[itemID]
+	clean := core.StripANSIStream(delta, &carry)
+	st.ansiCarry[itemID] = carry
+	if clean == "" {
 		return
 	}
-	clean := core.StripANSI(delta)
-	if clean == "" {
+	// Always retain the most recent tail (up to appToolOutputCap) so late failure
+	// diagnostics remain available even if early stdout exceeded the live streaming cap.
+	st.streamedTail[itemID] = keepUTF8Tail(st.streamedTail[itemID]+clean, appToolOutputCap)
+
+	if st.outTruncated[itemID] {
 		return
 	}
 	used := st.outBytes[itemID]
@@ -415,6 +579,24 @@ func (st *appStreamState) appendToolOutput(itemID, delta, sessID string, emit co
 	if st.pendingOutBuf.Len() >= appOutputFlushBytes || time.Since(st.lastOutFlush) >= appOutputFlushEvery || st.outTruncated[itemID] {
 		st.flushPendingOutput(sessID, emit)
 	}
+}
+
+func (st *appStreamState) takeStreamedOutput(itemID string) string {
+	delete(st.ansiCarry, itemID)
+	tail := st.streamedTail[itemID]
+	delete(st.streamedTail, itemID)
+	return strings.TrimSpace(tail)
+}
+
+func keepUTF8Tail(s string, maxBytes int) string {
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
+	}
+	start := len(s) - maxBytes
+	for start < len(s) && !utf8.RuneStart(s[start]) {
+		start++
+	}
+	return s[start:]
 }
 
 func (st *appStreamState) flushPendingOutput(sessID string, emit core.EmitFunc) {
@@ -831,6 +1013,22 @@ func handleAppServerNotification(
 		default:
 			if isAppToolItem(p.Item.Type) && emit != nil {
 				desc := describeAppToolItem(p.Item, true)
+				streamed := st.takeStreamedOutput(p.Item.ID)
+				if streamed != "" {
+					if p.Item.Type == "fileChange" && desc.isError {
+						if desc.output != "" {
+							diagBudget := appToolOutputCap / 2
+							diffBudget := appToolOutputCap - diagBudget - 2
+							diag := keepUTF8Tail(streamed, diagBudget)
+							diff := core.TruncateUTF8(desc.output, diffBudget)
+							desc.output = diag + "\n\n" + diff
+						} else {
+							desc.output = keepUTF8Tail(streamed, appToolOutputCap)
+						}
+					} else if desc.output == "" {
+						desc.output = streamed
+					}
+				}
 				emit(core.Event{
 					Kind:       core.EventToolEnd,
 					SessionID:  sessID,

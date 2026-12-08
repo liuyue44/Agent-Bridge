@@ -25,7 +25,7 @@ import (
 	"github.com/antigravity/agent-bridge/internal/updater"
 )
 
-const version = "0.3.9"
+const version = "0.3.10"
 
 func main() {
 	args := os.Args[1:]
@@ -96,6 +96,9 @@ func runServeMCP(args []string) (code int) {
 	defer hub.Close()
 
 	srv := mcp.NewServer("antigravity-agent-bridge", version, ui.HTML)
+	if pluginDir, err := updater.ResolvePluginDir("", ""); err == nil {
+		updater.CleanupOldArtifacts(pluginDir)
+	}
 	upd := updater.NewManager(updater.Options{CurrentVersion: version})
 	mcp.RegisterBridgeTools(srv, hub, upd)
 

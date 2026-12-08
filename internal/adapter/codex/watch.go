@@ -42,6 +42,7 @@ func WatchRolloutTurn(ctx context.Context, path string, startOffset int64, threa
 	var pending []byte
 	var skipping bool
 	var lastAssistant string
+	toolByCallID := make(map[string]string)
 
 	drain := func() (string, bool, error) {
 		f, err := os.Open(path)
@@ -96,7 +97,7 @@ func WatchRolloutTurn(ctx context.Context, path string, startOffset int64, threa
 			if len(line) == 0 {
 				continue
 			}
-			text, done, err := handleRolloutLine(line, threadID, &lastAssistant, emit)
+			text, done, err := handleRolloutLine(line, threadID, &lastAssistant, toolByCallID, emit)
 			if err != nil {
 				return lastAssistant, true, err
 			}
@@ -147,7 +148,7 @@ func WatchRolloutTurn(ctx context.Context, path string, startOffset int64, threa
 	}
 }
 
-func handleRolloutLine(line []byte, threadID string, lastAssistant *string, emit core.EmitFunc) (string, bool, error) {
+func handleRolloutLine(line []byte, threadID string, lastAssistant *string, toolByCallID map[string]string, emit core.EmitFunc) (string, bool, error) {
 	var rec struct {
 		Type    string          `json:"type"`
 		Payload json.RawMessage `json:"payload"`
@@ -231,26 +232,35 @@ func handleRolloutLine(line []byte, threadID string, lastAssistant *string, emit
 				}
 			}
 		case "function_call", "custom_tool_call":
-			if emit != nil && p.Name != "" {
+			if p.Name != "" {
 				hm := buildRolloutToolHistory(p.Name, p.Arguments, p.Input, time.Time{}, appToolOutputCap)
-				emit(core.Event{
-					Kind:       core.EventToolStart,
-					SessionID:  threadID,
-					ToolName:   hm.ToolName,
-					ToolAction: hm.ToolAction,
-					ToolCallID: p.CallID,
-					Text:       hm.Text,
-					Command:    hm.Command,
-					Output:     hm.Output,
-				})
+				if p.CallID != "" && toolByCallID != nil {
+					toolByCallID[p.CallID] = hm.ToolName
+				}
+				if emit != nil {
+					emit(core.Event{
+						Kind:       core.EventToolStart,
+						SessionID:  threadID,
+						ToolName:   hm.ToolName,
+						ToolAction: hm.ToolAction,
+						ToolCallID: p.CallID,
+						Text:       hm.Text,
+						Command:    hm.Command,
+						Output:     hm.Output,
+					})
+				}
 			}
 		case "function_call_output", "custom_tool_call_output":
 			if emit != nil {
-				out, isErr := core.CleanRolloutToolOutput(p.Output, appToolOutputCap)
+				toolName := p.Name
+				if toolName == "" && p.CallID != "" && toolByCallID != nil {
+					toolName = toolByCallID[p.CallID]
+				}
+				out, isErr := core.CleanRolloutToolOutputForTool(toolName, p.Output, appToolOutputCap)
 				emit(core.Event{
 					Kind:       core.EventToolEnd,
 					SessionID:  threadID,
-					ToolName:   p.Name,
+					ToolName:   toolName,
 					ToolCallID: p.CallID,
 					Output:     out,
 					IsError:    isErr,

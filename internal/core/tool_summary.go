@@ -148,15 +148,92 @@ func TruncateUTF8(s string, maxBytes int) string {
 
 // StripANSI removes terminal CSI/OSC escape codes and normalizes CRLF to LF.
 func StripANSI(s string) string {
-	if strings.IndexByte(s, '\x1b') < 0 && strings.IndexByte(s, '\r') < 0 {
+	return StripANSIStream(s, nil)
+}
+
+const (
+	ansiCarryDiscardCSI    = "\x00CSI"
+	ansiCarryDiscardOSC    = "\x00OSC"
+	ansiCarryDiscardOSCEsc = "\x00OSC_ESC"
+)
+
+// StripANSIStream strips ANSI escape sequences while carrying any incomplete trailing
+// escape sequence (or trailing CR) across streaming chunks when carry != nil.
+func StripANSIStream(chunk string, carry *string) string {
+	if chunk == "" {
+		return ""
+	}
+	s := chunk
+	if carry != nil && *carry != "" {
+		switch *carry {
+		case ansiCarryDiscardCSI:
+			*carry = ""
+			k := 0
+			for k < len(s) && (s[k] < 0x40 || s[k] > 0x7E) && s[k] != '\n' && s[k] != '\x1b' {
+				k++
+			}
+			if k >= len(s) {
+				*carry = ansiCarryDiscardCSI
+				return ""
+			}
+			if s[k] >= 0x40 && s[k] <= 0x7E {
+				s = s[k+1:]
+			} else {
+				s = s[k:]
+			}
+		case ansiCarryDiscardOSC, ansiCarryDiscardOSCEsc:
+			prevEsc := *carry == ansiCarryDiscardOSCEsc
+			*carry = ""
+			if prevEsc && len(s) > 0 && s[0] == '\\' {
+				s = s[1:]
+			} else {
+				terminated := false
+				for k := 0; k < len(s); k++ {
+					if s[k] == '\x07' {
+						s = s[k+1:]
+						terminated = true
+						break
+					}
+					if s[k] == '\x1b' {
+						if k+1 >= len(s) {
+							*carry = ansiCarryDiscardOSCEsc
+							return ""
+						}
+						if s[k+1] == '\\' {
+							s = s[k+2:]
+							terminated = true
+							break
+						}
+					}
+				}
+				if !terminated {
+					*carry = ansiCarryDiscardOSC
+					return ""
+				}
+			}
+		default:
+			s = *carry + s
+			*carry = ""
+		}
+	}
+	if s == "" {
+		return ""
+	}
+	if carry == nil && strings.IndexByte(s, '\x1b') < 0 && strings.IndexByte(s, '\r') < 0 {
 		return s
 	}
+	const maxCSICarry = 64
+	const maxOSCCarry = 2048
 	var b strings.Builder
 	b.Grow(len(s))
 	n := len(s)
 	for i := 0; i < n; i++ {
 		c := s[i]
 		if c == '\r' {
+			if i+1 == n && carry != nil {
+				*carry = "\r"
+				break
+			}
 			if i+1 < n && s[i+1] == '\n' {
 				continue
 			}
@@ -168,27 +245,66 @@ func StripANSI(s string) string {
 			continue
 		}
 		if i+1 >= n {
+			if carry != nil {
+				*carry = "\x1b"
+			}
 			break
 		}
 		next := s[i+1]
 		switch next {
 		case '[': // CSI: ESC [ params intermediate final(0x40..0x7E)
 			j := i + 2
-			for j < n && (s[j] < 0x40 || s[j] > 0x7E) {
+			for j < n && (s[j] < 0x40 || s[j] > 0x7E) && s[j] != '\n' && s[j] != '\x1b' {
 				j++
 			}
-			i = j
+			if j >= n {
+				if carry != nil {
+					if n-i <= maxCSICarry {
+						*carry = s[i:]
+					} else {
+						*carry = ansiCarryDiscardCSI
+					}
+				}
+				return b.String()
+			}
+			if s[j] >= 0x40 && s[j] <= 0x7E {
+				i = j
+			} else {
+				i = j - 1
+			}
 		case ']': // OSC: ESC ] ... (BEL or ESC \)
 			j := i + 2
+			terminated := false
+			endsWithEsc := false
 			for j < n {
 				if s[j] == '\x07' {
+					terminated = true
 					break
 				}
-				if s[j] == '\x1b' && j+1 < n && s[j+1] == '\\' {
-					j++
-					break
+				if s[j] == '\x1b' {
+					if j+1 >= n {
+						endsWithEsc = true
+						break
+					}
+					if s[j+1] == '\\' {
+						j++
+						terminated = true
+						break
+					}
 				}
 				j++
+			}
+			if !terminated {
+				if carry != nil {
+					if n-i <= maxOSCCarry {
+						*carry = s[i:]
+					} else if endsWithEsc {
+						*carry = ansiCarryDiscardOSCEsc
+					} else {
+						*carry = ansiCarryDiscardOSC
+					}
+				}
+				return b.String()
 			}
 			i = j
 		default:
@@ -224,13 +340,13 @@ func ShortenPath(p string) string {
 }
 
 // StripShellWrapper unwraps common shell invocations like `/bin/zsh -lc "..."`,
-// `bash -c '...'`, `powershell -NoProfile -Command "..."`, or `cmd /c ...`.
+// `bash -c '...'`, `C:\Program Files\PowerShell\7\pwsh.exe -Command ...`, or `cmd /c ...`.
 func StripShellWrapper(raw string) string {
 	s := strings.TrimSpace(raw)
 	if s == "" {
 		return ""
 	}
-	tok, rest := splitFirstShellToken(s)
+	tok, rest := splitLeadingShellExec(s)
 	if tok == "" || rest == "" {
 		return s
 	}
@@ -244,7 +360,7 @@ func StripShellWrapper(raw string) string {
 	}
 
 	switch base {
-	case "sh", "bash", "zsh", "dash", "fish", "ksh", "ash":
+	case "sh", "sh.exe", "bash", "bash.exe", "zsh", "zsh.exe", "dash", "fish", "ksh", "ash":
 		cur := rest
 		for cur != "" {
 			flag, next := splitFirstShellToken(cur)
@@ -282,9 +398,9 @@ func StripShellWrapper(raw string) string {
 					return unwrapped
 				}
 				return s
-			case "-noprofile", "-nologo", "-noninteractive", "-nop", "-nol":
+			case "-noprofile", "-nologo", "-noninteractive", "-nop", "-nol", "-sta", "-mta":
 				cur = next
-			case "-executionpolicy", "-ep", "-inputformat", "-outputformat":
+			case "-executionpolicy", "-ep", "-inputformat", "-outputformat", "-windowstyle", "-w":
 				_, cur = splitFirstShellToken(next)
 			default:
 				return s
@@ -311,6 +427,60 @@ func StripShellWrapper(raw string) string {
 		}
 	}
 	return s
+}
+
+// splitLeadingShellExec handles both quoted executables and unquoted Windows paths
+// with spaces (e.g. `C:\Program Files\PowerShell\7\pwsh.exe -Command ...`), always
+// stopping at the very first Windows executable extension boundary.
+func splitLeadingShellExec(s string) (token string, rest string) {
+	if len(s) >= 3 && s[0] != '"' && s[0] != '\'' &&
+		(((s[0] >= 'A' && s[0] <= 'Z') || (s[0] >= 'a' && s[0] <= 'z')) && s[1] == ':' && (s[2] == '\\' || s[2] == '/') || strings.HasPrefix(s, `\\`)) {
+		// Scan directly on s's byte offsets (ASCII case-insensitive) so multi-byte Unicode
+		// characters whose lowercase form changes byte length never shift indices.
+		for i := 0; i+4 <= len(s); i++ {
+			if s[i] == '"' || s[i] == '\'' {
+				break
+			}
+			if s[i] == '.' && hasWindowsExecExtAt(s, i) {
+				end := i + 4
+				if end == len(s) {
+					return s, ""
+				}
+				if s[end] == ' ' || s[end] == '\t' {
+					cand := s[:end]
+					switch strings.ToLower(baseNameAnySlash(cand)) {
+					case "pwsh.exe", "powershell.exe", "cmd.exe", "bash.exe", "sh.exe", "zsh.exe":
+						return cand, strings.TrimSpace(s[end+1:])
+					}
+					break
+				}
+			}
+		}
+	}
+	return splitFirstShellToken(s)
+}
+
+func hasWindowsExecExtAt(s string, dotIdx int) bool {
+	if dotIdx+4 > len(s) || s[dotIdx] != '.' {
+		return false
+	}
+	a := s[dotIdx+1] | 0x20
+	b := s[dotIdx+2] | 0x20
+	c := s[dotIdx+3] | 0x20
+	switch {
+	case a == 'e' && b == 'x' && c == 'e':
+		return true
+	case a == 'c' && b == 'm' && c == 'd':
+		return true
+	case a == 'b' && b == 'a' && c == 't':
+		return true
+	case a == 'c' && b == 'o' && c == 'm':
+		return true
+	case a == 'p' && (s[dotIdx+2]|0x20) == 's' && s[dotIdx+3] == '1':
+		return true
+	default:
+		return false
+	}
 }
 
 func baseNameAnySlash(p string) string {
@@ -406,9 +576,17 @@ func ClassifyShellCommand(raw string) (action, toolName, summary, unwrapped stri
 	if hasMutatingShellOp(effective) {
 		return "run", "shell", CompactOneLine(unwrapped, 160), unwrapped
 	}
-	// Only inspect the first pipeline stage (e.g. `rg ... | head -n 40` is still a search).
-	primary := firstPipelineStage(effective)
-	tokens := tokenizeShell(primary)
+	// Verify every downstream pipeline stage is a pure read-only filter (so `cat a | tee b` stays "run").
+	stages := splitPipelineStages(effective)
+	if len(stages) == 0 {
+		return "run", "shell", CompactOneLine(unwrapped, 160), unwrapped
+	}
+	for _, stage := range stages[1:] {
+		if !isReadOnlyFilterStage(stage) {
+			return "run", "shell", CompactOneLine(unwrapped, 160), unwrapped
+		}
+	}
+	tokens := tokenizeShell(stages[0])
 	if len(tokens) == 0 {
 		return "run", "shell", CompactOneLine(unwrapped, 160), unwrapped
 	}
@@ -497,7 +675,74 @@ func hasMutatingShellOp(s string) bool {
 	return false
 }
 
-func firstPipelineStage(s string) string {
+func splitPipelineStages(s string) []string {
+	var stages []string
+	var quote byte
+	start := 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if quote != 0 {
+			if c == '\\' && quote == '"' && i+1 < len(s) {
+				i++
+				continue
+			}
+			if c == quote {
+				quote = 0
+			}
+			continue
+		}
+		if c == '\'' || c == '"' {
+			quote = c
+			continue
+		}
+		if c == '\\' && i+1 < len(s) {
+			i++
+			continue
+		}
+		if c == '|' {
+			part := strings.TrimSpace(s[start:i])
+			if part != "" {
+				stages = append(stages, part)
+			}
+			start = i + 1
+		}
+	}
+	if tail := strings.TrimSpace(s[start:]); tail != "" {
+		stages = append(stages, tail)
+	}
+	return stages
+}
+
+func isReadOnlyFilterStage(stage string) bool {
+	if hasUnquotedScriptBlock(stage) {
+		return false
+	}
+	tokens := tokenizeShell(stage)
+	if len(tokens) == 0 {
+		return false
+	}
+	cmd := strings.ToLower(baseNameAnySlash(tokens[0]))
+	args := tokens[1:]
+	switch cmd {
+	case "head", "tail", "wc", "uniq", "cut", "tr", "nl", "cat", "less", "more",
+		"grep", "egrep", "fgrep", "rg", "ag", "ack", "fold", "fmt", "column", "rev", "jq",
+		"select-object", "select", "where-object", "where", "select-string",
+		"sort-object", "measure-object", "format-table", "ft", "format-list", "fl",
+		"out-string", "group-object":
+		return true
+	case "sort":
+		return isReadOnlySort(args)
+	case "sed":
+		return isReadOnlySed(args)
+	case "awk", "gawk", "mawk":
+		lower := strings.ToLower(stage)
+		return !strings.Contains(lower, "system(") && !strings.Contains(lower, "getline") && !strings.Contains(stage, ">")
+	default:
+		return false
+	}
+}
+
+func hasUnquotedScriptBlock(s string) bool {
 	var quote byte
 	for i := 0; i < len(s); i++ {
 		c := s[i]
@@ -515,11 +760,15 @@ func firstPipelineStage(s string) string {
 			quote = c
 			continue
 		}
-		if c == '|' {
-			return strings.TrimSpace(s[:i])
+		if c == '\\' && i+1 < len(s) {
+			i++
+			continue
+		}
+		if c == '{' || c == '}' || c == ';' {
+			return true
 		}
 	}
-	return s
+	return false
 }
 
 func tokenizeShell(s string) []string {
@@ -570,17 +819,134 @@ func tokenizeShell(s string) []string {
 	return out
 }
 
-func isReadOnlySed(args []string) bool {
-	hasN := false
+func isReadOnlySort(args []string) bool {
+	skipNext := false
 	for _, a := range args {
-		if a == "-i" || strings.HasPrefix(a, "-i") || a == "--in-place" || strings.HasPrefix(a, "--in-place=") {
+		if skipNext {
+			skipNext = false
+			continue
+		}
+		if a == "--" {
+			break
+		}
+		if a == "--output" || strings.HasPrefix(a, "--output=") {
 			return false
 		}
-		if a == "-n" || a == "--quiet" || a == "--silent" {
-			hasN = true
+		if strings.HasPrefix(a, "--") {
+			if a == "--key" || a == "--field-separator" || a == "--buffer-size" || a == "--temporary-directory" {
+				skipNext = true
+			}
+			continue
+		}
+		if len(a) > 1 && a[0] == '-' {
+			// Walk combined short options (e.g. `-ro out.txt` or `-nroout.txt`).
+			flags := a[1:]
+			for i := 0; i < len(flags); i++ {
+				switch flags[i] {
+				case 'o':
+					return false
+				case 'k', 't', 'S', 'T':
+					// Remaining characters in this token (or next token if at end) are the flag's argument.
+					if i+1 == len(flags) {
+						skipNext = true
+					}
+					i = len(flags)
+				}
+			}
 		}
 	}
-	return hasN
+	return true
+}
+
+func isReadOnlySed(args []string) bool {
+	hasN := false
+	var scripts []string
+	expectScript := false
+	afterDashDash := false
+	for _, a := range args {
+		if expectScript {
+			scripts = append(scripts, a)
+			expectScript = false
+			continue
+		}
+		if !afterDashDash && a == "--" {
+			afterDashDash = true
+			continue
+		}
+		if !afterDashDash && strings.HasPrefix(a, "-") && len(a) > 1 {
+			if a == "-i" || strings.HasPrefix(a, "-i") || a == "--in-place" || strings.HasPrefix(a, "--in-place=") ||
+				a == "-f" || strings.HasPrefix(a, "-f") || a == "--file" || strings.HasPrefix(a, "--file=") {
+				return false
+			}
+			if a == "-e" || a == "--expression" {
+				expectScript = true
+				continue
+			}
+			if strings.HasPrefix(a, "--expression=") {
+				scripts = append(scripts, strings.TrimPrefix(a, "--expression="))
+				continue
+			}
+			if a == "--quiet" || a == "--silent" {
+				hasN = true
+				continue
+			}
+			if !strings.HasPrefix(a, "--") {
+				flags := a[1:]
+				for i := 0; i < len(flags); i++ {
+					switch flags[i] {
+					case 'i', 'f':
+						return false
+					case 'n':
+						hasN = true
+					case 'e':
+						if i+1 < len(flags) {
+							scripts = append(scripts, flags[i+1:])
+						} else {
+							expectScript = true
+						}
+						i = len(flags)
+					}
+				}
+			}
+			continue
+		}
+		if len(scripts) == 0 {
+			scripts = append(scripts, a)
+		}
+	}
+	if !hasN || len(scripts) == 0 {
+		return false
+	}
+	for _, sc := range scripts {
+		if !isSafeSedPrintScript(sc) {
+			return false
+		}
+	}
+	return true
+}
+
+// isSafeSedPrintScript accepts only pure address/range print commands (e.g. `1,120p`, `45p;90,100p`, `$p`)
+// and conservatively rejects `w` (write file), `e` (exec), `s///w`, etc. so side-effecting sed runs stay `run`.
+func isSafeSedPrintScript(sc string) bool {
+	sc = strings.TrimSpace(sc)
+	if sc == "" {
+		return false
+	}
+	hasP := false
+	for i := 0; i < len(sc); i++ {
+		c := sc[i]
+		switch {
+		case c >= '0' && c <= '9':
+		case c == ',' || c == '$' || c == '+' || c == '~' || c == ';' || c == ' ' || c == '\t' || c == '!':
+		case c == 'p' || c == 'q':
+			if c == 'p' {
+				hasP = true
+			}
+		default:
+			return false
+		}
+	}
+	return hasP
 }
 
 func summarizeSearchTokens(args []string, fallback string) string {
@@ -634,12 +1000,13 @@ func summarizeReadTokens(cmd string, args []string, fallback string) string {
 			continue
 		}
 		if strings.HasPrefix(a, "-") {
-			switch a {
-			case "-n", "-c", "-b", "-w", "-v", "-s", "-e", "-f", "-TotalCount", "-Head", "-Tail":
-				if cmd == "sed" && a == "-n" {
+			la := strings.ToLower(a)
+			switch la {
+			case "-n", "-c", "-b", "-w", "-v", "-s", "-e", "-f", "-totalcount", "-first", "-last", "-head", "-tail", "-encoding":
+				if cmd == "sed" && la == "-n" {
 					continue
 				}
-				if cmd == "sed" && a == "-e" {
+				if cmd == "sed" && la == "-e" {
 					expectSedExpr = false
 					skipNext = true
 					continue
@@ -729,11 +1096,18 @@ func SummarizePatchFiles(patch string) string {
 // CleanRolloutToolOutput parses Codex rollout function_call_output / custom_tool_call_output
 // payloads, stripping boilerplate headers and detecting non-zero exit codes.
 func CleanRolloutToolOutput(raw json.RawMessage, maxBytes int) (output string, isError bool) {
+	return CleanRolloutToolOutputForTool("", raw, maxBytes)
+}
+
+// CleanRolloutToolOutputForTool is like CleanRolloutToolOutput, scoping plain-text patch
+// error heuristics to patch/edit tools when no explicit exit code metadata is present.
+func CleanRolloutToolOutputForTool(toolName string, raw json.RawMessage, maxBytes int) (output string, isError bool) {
 	b := bytes.TrimSpace(raw)
 	if len(b) == 0 || bytes.Equal(b, []byte("null")) {
 		return "", false
 	}
 	var text string
+	hasExplicitExit := false
 	if b[0] == '"' {
 		_ = json.Unmarshal(b, &text)
 	} else if b[0] == '{' {
@@ -745,8 +1119,11 @@ func CleanRolloutToolOutput(raw json.RawMessage, maxBytes int) (output string, i
 		}
 		if json.Unmarshal(b, &obj) == nil {
 			text = obj.Output
-			if obj.Metadata != nil && obj.Metadata.ExitCode != nil && *obj.Metadata.ExitCode != 0 {
-				isError = true
+			if obj.Metadata != nil && obj.Metadata.ExitCode != nil {
+				hasExplicitExit = true
+				if *obj.Metadata.ExitCode != 0 {
+					isError = true
+				}
 			}
 		}
 	} else if b[0] == '[' {
@@ -768,36 +1145,57 @@ func CleanRolloutToolOutput(raw json.RawMessage, maxBytes int) (output string, i
 	if strings.HasPrefix(text, "Chunk ID:") || strings.HasPrefix(text, "Wall time:") || strings.HasPrefix(text, "Exit code:") || strings.HasPrefix(text, "Process exited with code ") {
 		if idx := strings.Index(text, "\nOutput:\n"); idx >= 0 {
 			header := text[:idx]
-			if parseNonZeroExitHeader(header) {
-				isError = true
+			if nonZero, found := parseExitHeader(header); found {
+				hasExplicitExit = true
+				if nonZero {
+					isError = true
+				}
 			}
 			text = text[idx+len("\nOutput:\n"):]
-		} else if parseNonZeroExitHeader(text) {
-			isError = true
+		} else if nonZero, found := parseExitHeader(text); found {
+			hasExplicitExit = true
+			if nonZero {
+				isError = true
+			}
 		}
 	}
 	text = strings.TrimSpace(text)
+	lowerTool := strings.ToLower(strings.TrimSpace(toolName))
+	if !hasExplicitExit && !isError && (lowerTool == "apply_patch" || lowerTool == "edit" || lowerTool == "patch") && looksLikePatchError(text) {
+		isError = true
+	}
 	if text == "" {
 		return "", isError
 	}
 	return TruncateUTF8(text, maxBytes), isError
 }
 
-func parseNonZeroExitHeader(header string) bool {
+func looksLikePatchError(text string) bool {
+	if text == "" {
+		return false
+	}
+	lower := strings.ToLower(strings.TrimSpace(text))
+	return strings.HasPrefix(lower, "apply_patch verification failed:") ||
+		strings.HasPrefix(lower, "apply_patch failed:") ||
+		strings.HasPrefix(lower, "failed to parse patch") ||
+		strings.HasPrefix(lower, "failed to apply patch")
+}
+
+func parseExitHeader(header string) (nonZero bool, found bool) {
 	for _, line := range strings.Split(header, "\n") {
 		line = strings.TrimSpace(line)
 		for _, prefix := range []string{"Process exited with code ", "Exit code: "} {
 			if strings.HasPrefix(line, prefix) {
 				numStr := strings.Fields(strings.TrimPrefix(line, prefix))
 				if len(numStr) > 0 {
-					if code, err := strconv.Atoi(numStr[0]); err == nil && code != 0 {
-						return true
+					if code, err := strconv.Atoi(numStr[0]); err == nil {
+						return code != 0, true
 					}
 				}
 			}
 		}
 	}
-	return false
+	return false, false
 }
 
 // ShortFileList formats a slice of file paths into a compact UI summary (up to maxShow).
