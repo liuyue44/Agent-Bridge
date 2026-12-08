@@ -803,10 +803,12 @@ func readRolloutHistory(ctx context.Context, path string, limit int) ([]core.His
 
 	const maxLine = 2 << 20
 	const maxText = 12 << 10
+	const maxToolOut = 6 << 10
 	reader := bufio.NewReaderSize(r, 64<<10)
 	var msgs []core.HistoryMessage
+	toolIdxByCallID := make(map[string]int)
 
-	appendMsg := func(m core.HistoryMessage) {
+	appendMsg := func(m core.HistoryMessage, callID string) {
 		if len(m.Text) > maxText {
 			end := maxText
 			for end > 0 && !utf8.RuneStart(m.Text[end]) {
@@ -815,8 +817,19 @@ func readRolloutHistory(ctx context.Context, path string, limit int) ([]core.His
 			m.Text = m.Text[:end] + "\n… [truncated]"
 		}
 		msgs = append(msgs, m)
+		if callID != "" {
+			toolIdxByCallID[callID] = len(msgs) - 1
+		}
 		if limit > 0 && len(msgs) > limit*2 {
-			msgs = append([]core.HistoryMessage(nil), msgs[len(msgs)-limit:]...)
+			drop := len(msgs) - limit
+			msgs = append([]core.HistoryMessage(nil), msgs[drop:]...)
+			for k, idx := range toolIdxByCallID {
+				if idx < drop {
+					delete(toolIdxByCallID, k)
+				} else {
+					toolIdxByCallID[k] = idx - drop
+				}
+			}
 		}
 	}
 
@@ -861,8 +874,10 @@ func readRolloutHistory(ctx context.Context, path string, limit int) ([]core.His
 					Type      string          `json:"type"`
 					Role      string          `json:"role"`
 					Name      string          `json:"name"`
+					CallID    string          `json:"call_id"`
 					Arguments json.RawMessage `json:"arguments"`
 					Input     json.RawMessage `json:"input"`
+					Output    json.RawMessage `json:"output"`
 					Summary   []struct {
 						Text string `json:"text"`
 					} `json:"summary"`
@@ -881,7 +896,7 @@ func readRolloutHistory(ctx context.Context, path string, limit int) ([]core.His
 							}
 						}
 						if text := strings.Join(parts, "\n\n"); text != "" {
-							appendMsg(core.HistoryMessage{Role: "thinking", Text: text, Timestamp: rec.Timestamp})
+							appendMsg(core.HistoryMessage{Role: "thinking", Text: text, Timestamp: rec.Timestamp}, "")
 						}
 					case "message":
 						if p.Role == "user" || p.Role == "assistant" {
@@ -897,16 +912,25 @@ func readRolloutHistory(ctx context.Context, path string, limit int) ([]core.His
 								parts = append(parts, t)
 							}
 							if text := strings.Join(parts, "\n"); text != "" {
-								appendMsg(core.HistoryMessage{Role: p.Role, Text: text, Timestamp: rec.Timestamp})
+								appendMsg(core.HistoryMessage{Role: p.Role, Text: text, Timestamp: rec.Timestamp}, "")
 							}
 						}
 					case "function_call", "custom_tool_call":
 						if p.Name != "" {
-							detail := core.SummarizeToolArgs(p.Arguments)
-							if detail == "" {
-								detail = core.SummarizeToolArgs(p.Input)
+							msg := buildRolloutToolHistory(p.Name, p.Arguments, p.Input, rec.Timestamp, maxToolOut)
+							appendMsg(msg, p.CallID)
+						}
+					case "function_call_output", "custom_tool_call_output":
+						if p.CallID != "" {
+							if idx, ok := toolIdxByCallID[p.CallID]; ok && idx >= 0 && idx < len(msgs) {
+								out, isErr := core.CleanRolloutToolOutput(p.Output, maxToolOut)
+								if isErr {
+									msgs[idx].IsError = true
+								}
+								if out != "" && msgs[idx].Output == "" {
+									msgs[idx].Output = out
+								}
 							}
-							appendMsg(core.HistoryMessage{Role: "tool", ToolName: p.Name, Text: detail, Timestamp: rec.Timestamp})
 						}
 					}
 				}
@@ -920,4 +944,85 @@ func readRolloutHistory(ctx context.Context, path string, limit int) ([]core.His
 		msgs = msgs[len(msgs)-limit:]
 	}
 	return msgs, nil
+}
+
+func buildRolloutToolHistory(name string, args, input json.RawMessage, ts time.Time, maxOut int) core.HistoryMessage {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	switch lower {
+	case "exec", "exec_command", "shell", "shell_command", "bash", "local_shell", "container.exec":
+		rawCmd := core.ExtractRawToolArg(args, "cmd", "command")
+		if rawCmd == "" {
+			rawCmd = core.ExtractRawToolArg(input, "cmd", "command")
+		}
+		if rawCmd != "" {
+			action, toolName, summary, unwrapped := core.ClassifyShellCommand(rawCmd)
+			return core.HistoryMessage{
+				Role:       "tool",
+				ToolName:   toolName,
+				ToolAction: action,
+				Text:       summary,
+				Command:    unwrapped,
+				Timestamp:  ts,
+			}
+		}
+	case "apply_patch":
+		patch := core.ExtractRawToolArg(input, "patch", "input")
+		if patch == "" {
+			patch = core.ExtractRawToolArg(args, "patch", "input")
+		}
+		files := core.SummarizePatchFiles(patch)
+		if files == "" {
+			files = core.SummarizeToolArgs(input)
+		}
+		return core.HistoryMessage{
+			Role:       "tool",
+			ToolName:   "edit",
+			ToolAction: "edit",
+			Text:       files,
+			Output:     core.TruncateUTF8(strings.TrimSpace(patch), maxOut),
+			Timestamp:  ts,
+		}
+	case "web_search", "search_web":
+		detail := firstNonEmpty(core.SummarizeToolArgs(args), core.SummarizeToolArgs(input))
+		return core.HistoryMessage{
+			Role:       "tool",
+			ToolName:   "web_search",
+			ToolAction: "web",
+			Text:       detail,
+			Timestamp:  ts,
+		}
+	case "view_image", "image_view":
+		path := firstNonEmpty(core.ExtractRawToolArg(args, "path"), core.ExtractRawToolArg(input, "path"))
+		return core.HistoryMessage{
+			Role:       "tool",
+			ToolName:   "image_view",
+			ToolAction: "read",
+			Text:       core.ShortenPath(path),
+			Command:    path,
+			Timestamp:  ts,
+		}
+	}
+
+	detail := core.SummarizeToolArgs(args)
+	if detail == "" {
+		detail = core.SummarizeToolArgs(input)
+	}
+	action := ""
+	switch {
+	case strings.Contains(lower, "read"):
+		action = "read"
+	case strings.Contains(lower, "search") || strings.Contains(lower, "grep"):
+		action = "search"
+	case strings.Contains(lower, "edit") || strings.Contains(lower, "write") || strings.Contains(lower, "patch"):
+		action = "edit"
+	case strings.Contains(lower, "spawn") || lower == "wait" || strings.Contains(lower, "agent"):
+		action = "agent"
+	}
+	return core.HistoryMessage{
+		Role:       "tool",
+		ToolName:   name,
+		ToolAction: action,
+		Text:       detail,
+		Timestamp:  ts,
+	}
 }

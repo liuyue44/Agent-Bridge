@@ -13,13 +13,14 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/antigravity/agent-bridge/internal/core"
 	"github.com/antigravity/agent-bridge/internal/envpath"
 	"github.com/antigravity/agent-bridge/internal/proclimit"
 )
 
-const bridgeClientVersion = "0.3.8"
+const bridgeClientVersion = "0.3.9"
 
 type appRPCMsg struct {
 	JSONRPC string          `json:"jsonrpc,omitempty"`
@@ -296,10 +297,7 @@ func (a *Adapter) dispatchManagedAppServer(ctx context.Context, bin string, req 
 	targetTurnID := turnResp.Turn.ID
 
 	// 4. Stream notifications until turn/completed
-	var lastMsg string
-	var deltaBuf strings.Builder
-	var streamErr error
-	var itemImgPaths []string
+	st := newAppStreamState()
 	turnCompleted := false
 
 	for scanner.Scan() {
@@ -315,30 +313,32 @@ func (a *Adapter) dispatchManagedAppServer(ctx context.Context, bin string, req 
 			replyDecline(msg.ID)
 			continue
 		}
-		done := handleAppServerNotification(msg.Method, msg.Params, sessID, targetTurnID, emit, &deltaBuf, &lastMsg, &itemImgPaths, &streamErr)
+		done := handleAppServerNotification(msg.Method, msg.Params, sessID, targetTurnID, emit, st)
 		if done {
 			turnCompleted = true
 			break
 		}
 	}
+	st.flushPendingOutput(sessID, emit)
 
 	_ = stdin.Close()
 	waitErr := cmd.Wait()
 
-	if lastMsg == "" && deltaBuf.Len() > 0 {
-		lastMsg = deltaBuf.String()
+	lastMsg := st.lastMsg
+	if lastMsg == "" && st.deltaBuf.Len() > 0 {
+		lastMsg = st.deltaBuf.String()
 	}
 
 	// 5. Collect generated images and copy into requested target or workspace/generated_images
-	if collected := collectGeneratedImages(home, sessID, beforeImgs, itemImgPaths, req.OutputFile, req.OutputDir, req.Cwd); len(collected) > 0 && emit != nil {
+	if collected := collectGeneratedImages(home, sessID, beforeImgs, st.imgPaths, req.OutputFile, req.OutputDir, req.Cwd); len(collected) > 0 && emit != nil {
 		emit(core.Event{Kind: core.EventSessionUpdate, SessionID: sessID, Images: collected})
 	}
 
 	if runCtx.Err() != nil {
 		return sessID, lastMsg, runCtx.Err()
 	}
-	if streamErr != nil {
-		return sessID, lastMsg, streamErr
+	if st.streamErr != nil {
+		return sessID, lastMsg, st.streamErr
 	}
 	if waitErr != nil && (!turnCompleted || lastMsg == "") {
 		errTxt := strings.TrimSpace(stderr.String())
@@ -353,23 +353,373 @@ func (a *Adapter) dispatchManagedAppServer(ctx context.Context, bin string, req 
 	return sessID, lastMsg, nil
 }
 
+const (
+	appToolOutputCap    = 8 << 10
+	appOutputFlushBytes = 1024
+	appOutputFlushEvery = 120 * time.Millisecond
+)
+
+type appStreamState struct {
+	deltaBuf          strings.Builder
+	lastMsg           string
+	imgPaths          []string
+	streamErr         error
+	sawReasoningDelta map[string]bool
+	sawPlanDelta      map[string]bool
+	outBytes          map[string]int
+	outTruncated      map[string]bool
+	pendingOutItemID  string
+	pendingOutBuf     strings.Builder
+	lastOutFlush      time.Time
+}
+
+func newAppStreamState() *appStreamState {
+	return &appStreamState{
+		sawReasoningDelta: make(map[string]bool),
+		sawPlanDelta:      make(map[string]bool),
+		outBytes:          make(map[string]int),
+		outTruncated:      make(map[string]bool),
+	}
+}
+
+func (st *appStreamState) appendToolOutput(itemID, delta, sessID string, emit core.EmitFunc) {
+	if itemID == "" || delta == "" || emit == nil {
+		return
+	}
+	if st.pendingOutItemID != "" && st.pendingOutItemID != itemID {
+		st.flushPendingOutput(sessID, emit)
+	}
+	if st.outTruncated[itemID] {
+		return
+	}
+	clean := core.StripANSI(delta)
+	if clean == "" {
+		return
+	}
+	used := st.outBytes[itemID]
+	rem := appToolOutputCap - used
+	if rem <= 0 {
+		st.outTruncated[itemID] = true
+		return
+	}
+	if len(clean) > rem {
+		clean = core.TruncateUTF8(clean, rem)
+		st.outTruncated[itemID] = true
+	}
+	st.outBytes[itemID] = used + len(clean)
+	st.pendingOutItemID = itemID
+	st.pendingOutBuf.WriteString(clean)
+	if st.lastOutFlush.IsZero() {
+		st.lastOutFlush = time.Now()
+	}
+	if st.pendingOutBuf.Len() >= appOutputFlushBytes || time.Since(st.lastOutFlush) >= appOutputFlushEvery || st.outTruncated[itemID] {
+		st.flushPendingOutput(sessID, emit)
+	}
+}
+
+func (st *appStreamState) flushPendingOutput(sessID string, emit core.EmitFunc) {
+	if st.pendingOutItemID == "" || st.pendingOutBuf.Len() == 0 {
+		st.pendingOutItemID = ""
+		st.pendingOutBuf.Reset()
+		return
+	}
+	if emit != nil {
+		emit(core.Event{
+			Kind:       core.EventToolOutput,
+			SessionID:  sessID,
+			ToolCallID: st.pendingOutItemID,
+			Text:       st.pendingOutBuf.String(),
+		})
+	}
+	st.pendingOutItemID = ""
+	st.pendingOutBuf.Reset()
+	st.lastOutFlush = time.Now()
+}
+
+type appCommandAction struct {
+	Type    string `json:"type"`
+	Command string `json:"command"`
+	Name    string `json:"name"`
+	Path    string `json:"path"`
+	Query   string `json:"query"`
+}
+
+type appFileChange struct {
+	Path string `json:"path"`
+	Kind struct {
+		Type     string `json:"type"`
+		MovePath string `json:"move_path"`
+	} `json:"kind"`
+	Diff string `json:"diff"`
+}
+
+type appThreadItem struct {
+	ID               string             `json:"id"`
+	Type             string             `json:"type"`
+	Text             string             `json:"text"`
+	Summary          []string           `json:"summary"`
+	Command          string             `json:"command"`
+	CommandActions   []appCommandAction `json:"commandActions"`
+	AggregatedOutput string             `json:"aggregatedOutput"`
+	ExitCode         *int               `json:"exitCode"`
+	DurationMs       int64              `json:"durationMs"`
+	Changes          []appFileChange    `json:"changes"`
+	Server           string             `json:"server"`
+	Tool             string             `json:"tool"`
+	Arguments        json.RawMessage    `json:"arguments"`
+	Result           json.RawMessage    `json:"result"`
+	Error            *struct {
+		Message string `json:"message"`
+	} `json:"error"`
+	Query     string `json:"query"`
+	Path      string `json:"path"`
+	Prompt    string `json:"prompt"`
+	Status    string `json:"status"`
+	SavedPath string `json:"savedPath"`
+}
+
+type describedAppTool struct {
+	action     string
+	toolName   string
+	detail     string
+	command    string
+	output     string
+	exitCode   *int
+	durationMs int64
+	isError    bool
+}
+
+func describeAppToolItem(item appThreadItem, completed bool) describedAppTool {
+	d := describedAppTool{
+		durationMs: item.DurationMs,
+		isError:    item.Status == "failed" || item.Status == "declined",
+	}
+	switch item.Type {
+	case "commandExecution":
+		unwrapped := core.StripShellWrapper(item.Command)
+		d.command = unwrapped
+		d.exitCode = item.ExitCode
+		if completed && item.ExitCode != nil && *item.ExitCode != 0 {
+			d.isError = true
+		}
+		if len(item.CommandActions) > 0 {
+			action, toolName, detail := classifyCommandActions(item.CommandActions, unwrapped)
+			d.action, d.toolName, d.detail = action, toolName, detail
+		} else {
+			d.action, d.toolName, d.detail, d.command = core.ClassifyShellCommand(item.Command)
+		}
+		if completed && item.AggregatedOutput != "" {
+			if clean := strings.TrimSpace(core.StripANSI(item.AggregatedOutput)); clean != "" {
+				d.output = core.TruncateUTF8(clean, appToolOutputCap)
+			}
+		}
+
+	case "fileChange":
+		d.action = "edit"
+		d.toolName = "edit"
+		if len(item.Changes) > 0 {
+			paths := make([]string, 0, len(item.Changes))
+			cmdLines := make([]string, 0, len(item.Changes))
+			var diffBuf strings.Builder
+			for _, ch := range item.Changes {
+				p := strings.TrimSpace(ch.Path)
+				if p != "" {
+					paths = append(paths, p)
+					verb := ch.Kind.Type
+					if verb == "" {
+						verb = "update"
+					}
+					if ch.Kind.MovePath != "" {
+						cmdLines = append(cmdLines, fmt.Sprintf("%s %s -> %s", verb, p, ch.Kind.MovePath))
+					} else {
+						cmdLines = append(cmdLines, fmt.Sprintf("%s %s", verb, p))
+					}
+				}
+				if completed && strings.TrimSpace(ch.Diff) != "" && diffBuf.Len() < appToolOutputCap {
+					if diffBuf.Len() > 0 {
+						diffBuf.WriteString("\n\n")
+					}
+					if len(item.Changes) > 1 && p != "" {
+						diffBuf.WriteString("=== ")
+						diffBuf.WriteString(core.ShortenPath(p))
+						diffBuf.WriteString(" ===\n")
+					}
+					diffBuf.WriteString(strings.TrimSpace(ch.Diff))
+				}
+			}
+			d.detail = core.ShortFileList(paths, 3)
+			d.command = strings.Join(cmdLines, "\n")
+			if diffBuf.Len() > 0 {
+				d.output = core.TruncateUTF8(diffBuf.String(), appToolOutputCap)
+			}
+		}
+
+	case "mcpToolCall":
+		d.action = "mcp"
+		if item.Server != "" && item.Tool != "" {
+			d.toolName = item.Server + "/" + item.Tool
+		} else {
+			d.toolName = firstNonEmpty(item.Tool, item.Server, "mcp")
+		}
+		d.detail = core.SummarizeToolArgs(item.Arguments)
+		if completed {
+			if item.Error != nil && strings.TrimSpace(item.Error.Message) != "" {
+				d.isError = true
+				d.output = core.TruncateUTF8(strings.TrimSpace(item.Error.Message), appToolOutputCap)
+			} else if out := extractMCPResultText(item.Result); out != "" {
+				d.output = core.TruncateUTF8(out, appToolOutputCap)
+			}
+		}
+
+	case "dynamicToolCall":
+		d.action = "mcp"
+		d.toolName = firstNonEmpty(item.Tool, "tool")
+		d.detail = core.SummarizeToolArgs(item.Arguments)
+
+	case "webSearch":
+		d.action = "web"
+		d.toolName = "web_search"
+		d.detail = core.CompactOneLine(item.Query, 160)
+
+	case "imageGeneration":
+		d.action = "image"
+		d.toolName = "image_generation"
+		if item.SavedPath != "" {
+			d.detail = core.ShortenPath(item.SavedPath)
+			d.command = item.SavedPath
+		}
+
+	case "imageView":
+		d.action = "read"
+		d.toolName = "image_view"
+		d.detail = core.ShortenPath(item.Path)
+		d.command = item.Path
+
+	case "collabAgentToolCall":
+		d.action = "agent"
+		d.toolName = firstNonEmpty(item.Tool, "subagent")
+		d.detail = core.CompactOneLine(item.Prompt, 140)
+
+	default:
+		d.action = "run"
+		d.toolName = firstNonEmpty(item.Tool, item.Type)
+		d.detail = core.CompactOneLine(firstNonEmpty(item.Command, item.Query, item.Path), 160)
+	}
+	return d
+}
+
+func classifyCommandActions(actions []appCommandAction, unwrapped string) (action, toolName, detail string) {
+	var searches []string
+	var reads []string
+	var lists []string
+	for _, a := range actions {
+		switch a.Type {
+		case "search":
+			q := strings.TrimSpace(a.Query)
+			p := core.ShortenPath(a.Path)
+			switch {
+			case q != "" && p != "":
+				searches = append(searches, q+" · "+p)
+			case q != "":
+				searches = append(searches, q)
+			case p != "":
+				searches = append(searches, p)
+			}
+		case "read":
+			p := firstNonEmpty(a.Path, a.Name)
+			if p != "" {
+				reads = append(reads, p)
+			}
+		case "listFiles":
+			p := strings.TrimSpace(a.Path)
+			if p == "" {
+				p = "."
+			}
+			lists = append(lists, p)
+		default:
+			// Any unknown/mutating sub-command treats the command as a general shell run.
+			return "run", "shell", core.CompactOneLine(unwrapped, 160)
+		}
+	}
+	if len(searches) > 0 {
+		return "search", "search", core.CompactOneLine(strings.Join(dedupeStrings(searches), "; "), 160)
+	}
+	if len(reads) > 0 {
+		return "read", "read", core.ShortFileList(reads, 3)
+	}
+	if len(lists) > 0 {
+		return "list", "list", core.ShortFileList(lists, 2)
+	}
+	return "run", "shell", core.CompactOneLine(unwrapped, 160)
+}
+
+func dedupeStrings(in []string) []string {
+	seen := make(map[string]bool, len(in))
+	out := make([]string, 0, len(in))
+	for _, s := range in {
+		if s != "" && !seen[s] {
+			seen[s] = true
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func extractMCPResultText(raw json.RawMessage) string {
+	b := bytes.TrimSpace(raw)
+	if len(b) == 0 || bytes.Equal(b, []byte("null")) {
+		return ""
+	}
+	var obj struct {
+		Content []struct {
+			Text string `json:"text"`
+		} `json:"content"`
+	}
+	if json.Unmarshal(b, &obj) == nil && len(obj.Content) > 0 {
+		var parts []string
+		for _, c := range obj.Content {
+			if t := strings.TrimSpace(c.Text); t != "" {
+				parts = append(parts, t)
+			}
+		}
+		if len(parts) > 0 {
+			return strings.Join(parts, "\n")
+		}
+	}
+	var str string
+	if json.Unmarshal(b, &str) == nil {
+		return strings.TrimSpace(str)
+	}
+	return ""
+}
+
 func handleAppServerNotification(
 	method string,
 	params json.RawMessage,
 	sessID, targetTurnID string,
 	emit core.EmitFunc,
-	deltaBuf *strings.Builder,
-	lastMsg *string,
-	imgPaths *[]string,
-	streamErr *error,
+	st *appStreamState,
 ) bool {
+	if method == "item/commandExecution/outputDelta" || method == "item/fileChange/outputDelta" {
+		var p struct {
+			ItemID string `json:"itemId"`
+			Delta  string `json:"delta"`
+		}
+		if json.Unmarshal(params, &p) == nil {
+			st.appendToolOutput(p.ItemID, p.Delta, sessID, emit)
+		}
+		return false
+	}
+
+	st.flushPendingOutput(sessID, emit)
+
 	switch method {
 	case "item/agentMessage/delta":
 		var p struct {
 			Delta string `json:"delta"`
 		}
 		if json.Unmarshal(params, &p) == nil && p.Delta != "" {
-			deltaBuf.WriteString(p.Delta)
+			st.deltaBuf.WriteString(p.Delta)
 			if emit != nil {
 				emit(core.Event{Kind: core.EventDelta, SessionID: sessID, Role: "assistant", Text: p.Delta})
 			}
@@ -377,10 +727,30 @@ func handleAppServerNotification(
 
 	case "item/reasoning/summaryTextDelta", "item/reasoning/textDelta":
 		var p struct {
-			Delta string `json:"delta"`
+			ItemID string `json:"itemId"`
+			Delta  string `json:"delta"`
 		}
-		if json.Unmarshal(params, &p) == nil && p.Delta != "" && emit != nil {
-			emit(core.Event{Kind: core.EventThinking, SessionID: sessID, Role: "assistant", Text: p.Delta})
+		if json.Unmarshal(params, &p) == nil && p.Delta != "" {
+			if p.ItemID != "" {
+				st.sawReasoningDelta[p.ItemID] = true
+			}
+			if emit != nil {
+				emit(core.Event{Kind: core.EventThinking, SessionID: sessID, Role: "assistant", Text: p.Delta})
+			}
+		}
+
+	case "item/plan/delta":
+		var p struct {
+			ItemID string `json:"itemId"`
+			Delta  string `json:"delta"`
+		}
+		if json.Unmarshal(params, &p) == nil && p.Delta != "" {
+			if p.ItemID != "" {
+				st.sawPlanDelta[p.ItemID] = true
+			}
+			if emit != nil {
+				emit(core.Event{Kind: core.EventThinking, SessionID: sessID, Role: "assistant", Text: p.Delta})
+			}
 		}
 
 	case "item/reasoning/summaryPartAdded":
@@ -390,39 +760,28 @@ func handleAppServerNotification(
 
 	case "item/started":
 		var p struct {
-			Item struct {
-				ID      string `json:"id"`
-				Type    string `json:"type"`
-				Command string `json:"command"`
-				Tool    string `json:"tool"`
-				Query   string `json:"query"`
-			} `json:"item"`
+			Item appThreadItem `json:"item"`
 		}
 		if json.Unmarshal(params, &p) == nil && emit != nil {
-			if p.Item.Type == "reasoning" {
+			if p.Item.Type == "reasoning" || p.Item.Type == "plan" {
 				emit(core.Event{Kind: core.EventThinking, SessionID: sessID, Role: "assistant"})
 			} else if isAppToolItem(p.Item.Type) {
+				desc := describeAppToolItem(p.Item, false)
 				emit(core.Event{
 					Kind:       core.EventToolStart,
 					SessionID:  sessID,
 					ToolCallID: p.Item.ID,
-					ToolName:   firstNonEmpty(p.Item.Tool, p.Item.Type),
-					Text:       firstNonEmpty(p.Item.Command, p.Item.Query),
+					ToolName:   desc.toolName,
+					ToolAction: desc.action,
+					Text:       desc.detail,
+					Command:    desc.command,
 				})
 			}
 		}
 
 	case "item/completed":
 		var p struct {
-			Item struct {
-				ID        string `json:"id"`
-				Type      string `json:"type"`
-				Text      string `json:"text"`
-				Tool      string `json:"tool"`
-				Command   string `json:"command"`
-				Status    string `json:"status"`
-				SavedPath string `json:"savedPath"`
-			} `json:"item"`
+			Item appThreadItem `json:"item"`
 		}
 		if json.Unmarshal(params, &p) != nil {
 			return false
@@ -430,33 +789,60 @@ func handleAppServerNotification(
 		switch p.Item.Type {
 		case "agentMessage":
 			if p.Item.Text != "" {
-				*lastMsg = p.Item.Text
-				deltaBuf.Reset()
+				st.lastMsg = p.Item.Text
+				st.deltaBuf.Reset()
 				if emit != nil {
 					emit(core.Event{Kind: core.EventMessage, SessionID: sessID, Role: "assistant", Text: p.Item.Text})
 				}
 			}
+		case "reasoning":
+			if !st.sawReasoningDelta[p.Item.ID] && len(p.Item.Summary) > 0 && emit != nil {
+				var parts []string
+				for _, s := range p.Item.Summary {
+					if t := strings.TrimSpace(s); t != "" {
+						parts = append(parts, t)
+					}
+				}
+				if joined := strings.Join(parts, "\n\n"); joined != "" {
+					emit(core.Event{Kind: core.EventThinking, SessionID: sessID, Role: "assistant", Text: joined})
+				}
+			}
+		case "plan":
+			if !st.sawPlanDelta[p.Item.ID] && strings.TrimSpace(p.Item.Text) != "" && emit != nil {
+				emit(core.Event{Kind: core.EventThinking, SessionID: sessID, Role: "assistant", Text: strings.TrimSpace(p.Item.Text)})
+			}
 		case "imageGeneration":
 			if p.Item.SavedPath != "" {
-				*imgPaths = append(*imgPaths, p.Item.SavedPath)
+				st.imgPaths = append(st.imgPaths, p.Item.SavedPath)
 			}
 			if emit != nil {
+				desc := describeAppToolItem(p.Item, true)
 				emit(core.Event{
 					Kind:       core.EventToolEnd,
 					SessionID:  sessID,
 					ToolCallID: p.Item.ID,
-					ToolName:   "image_generation",
-					IsError:    p.Item.Status == "failed",
+					ToolName:   desc.toolName,
+					ToolAction: desc.action,
+					Text:       desc.detail,
+					Command:    desc.command,
+					IsError:    desc.isError,
 				})
 			}
 		default:
 			if isAppToolItem(p.Item.Type) && emit != nil {
+				desc := describeAppToolItem(p.Item, true)
 				emit(core.Event{
 					Kind:       core.EventToolEnd,
 					SessionID:  sessID,
 					ToolCallID: p.Item.ID,
-					ToolName:   firstNonEmpty(p.Item.Tool, p.Item.Type),
-					IsError:    p.Item.Status == "failed",
+					ToolName:   desc.toolName,
+					ToolAction: desc.action,
+					Text:       desc.detail,
+					Command:    desc.command,
+					Output:     desc.output,
+					ExitCode:   desc.exitCode,
+					DurationMs: desc.durationMs,
+					IsError:    desc.isError,
 				})
 			}
 		}
@@ -469,7 +855,7 @@ func handleAppServerNotification(
 			} `json:"error"`
 		}
 		if json.Unmarshal(params, &p) == nil && !p.WillRetry && p.Error != nil && p.Error.Message != "" {
-			*streamErr = errors.New(p.Error.Message)
+			st.streamErr = errors.New(p.Error.Message)
 		}
 
 	case "turn/completed":
@@ -488,9 +874,9 @@ func handleAppServerNotification(
 			}
 			if p.Turn.Status == "failed" || p.Turn.Status == "interrupted" {
 				if p.Turn.Error != nil && p.Turn.Error.Message != "" {
-					*streamErr = errors.New(p.Turn.Error.Message)
-				} else if *streamErr == nil {
-					*streamErr = fmt.Errorf("turn %s", p.Turn.Status)
+					st.streamErr = errors.New(p.Turn.Error.Message)
+				} else if st.streamErr == nil {
+					st.streamErr = fmt.Errorf("turn %s", p.Turn.Status)
 				}
 			}
 		}
@@ -501,7 +887,7 @@ func handleAppServerNotification(
 
 func isAppToolItem(t string) bool {
 	switch t {
-	case "commandExecution", "fileChange", "mcpToolCall", "webSearch", "imageGeneration", "collabAgentToolCall", "dynamicToolCall":
+	case "commandExecution", "fileChange", "mcpToolCall", "webSearch", "imageGeneration", "imageView", "collabAgentToolCall", "dynamicToolCall":
 		return true
 	}
 	return false

@@ -199,11 +199,14 @@ func handleRolloutLine(line []byte, threadID string, lastAssistant *string, emit
 
 	case "response_item":
 		var p struct {
-			Type    string `json:"type"`
-			Role    string `json:"role"`
-			Name    string `json:"name"`
-			CallID  string `json:"call_id"`
-			Content []struct {
+			Type      string          `json:"type"`
+			Role      string          `json:"role"`
+			Name      string          `json:"name"`
+			CallID    string          `json:"call_id"`
+			Arguments json.RawMessage `json:"arguments"`
+			Input     json.RawMessage `json:"input"`
+			Output    json.RawMessage `json:"output"`
+			Content   []struct {
 				Type string `json:"type"`
 				Text string `json:"text"`
 			} `json:"content"`
@@ -227,13 +230,31 @@ func handleRolloutLine(line []byte, threadID string, lastAssistant *string, emit
 					}
 				}
 			}
-		case "function_call":
-			if emit != nil {
-				emit(core.Event{Kind: core.EventToolStart, SessionID: threadID, ToolName: p.Name, ToolCallID: p.CallID})
+		case "function_call", "custom_tool_call":
+			if emit != nil && p.Name != "" {
+				hm := buildRolloutToolHistory(p.Name, p.Arguments, p.Input, time.Time{}, appToolOutputCap)
+				emit(core.Event{
+					Kind:       core.EventToolStart,
+					SessionID:  threadID,
+					ToolName:   hm.ToolName,
+					ToolAction: hm.ToolAction,
+					ToolCallID: p.CallID,
+					Text:       hm.Text,
+					Command:    hm.Command,
+					Output:     hm.Output,
+				})
 			}
-		case "function_call_output":
+		case "function_call_output", "custom_tool_call_output":
 			if emit != nil {
-				emit(core.Event{Kind: core.EventToolEnd, SessionID: threadID, ToolName: p.Name, ToolCallID: p.CallID})
+				out, isErr := core.CleanRolloutToolOutput(p.Output, appToolOutputCap)
+				emit(core.Event{
+					Kind:       core.EventToolEnd,
+					SessionID:  threadID,
+					ToolName:   p.Name,
+					ToolCallID: p.CallID,
+					Output:     out,
+					IsError:    isErr,
+				})
 			}
 		}
 	}

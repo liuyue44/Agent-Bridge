@@ -2,6 +2,16 @@
 
 本文件记录 **Antigravity Agent Bridge** 各版本的主要功能更新与问题修复。
 
+## v0.3.9 (2026-12-08)
+
+### 界面与过程体验优化
+- **Codex 执行过程全面语义化展示（仿 Codex 桌面端）**：后端 `app-server` 优先解析原生 `commandActions`（`read` / `search` / `listFiles` / `unknown`）并自动剥离 `/bin/zsh -lc`、`bash -c`、`powershell -Command`、`cmd /c` 等 shell 外壳，彻底替代满屏原始 `commandExecution`；同时解析 `fileChange` 变更文件列表与 Diff、`mcpToolCall` 结果、`imageView` 与 `plan` 增量，并同步将会话状态栏活动文案语义化。
+- **连续只读探索自动合并折叠**：时间轴内连续 2 条及以上无错只读探索步骤（读取、搜索、浏览目录）自动归拢为单行 `已探索 N 次搜索 · M 个文件`（运行中动态提示当前步骤），点击可展开逐条查看；实际命令执行、文件修改与失败步骤保持独立醒目呈现，外层折叠徽章同步改为语义统计（`搜索 ×N`、`读取 ×N`、`修改 ×N`、`执行 ×N`）。
+- **接入实时与完整命令输出 / Diff 查看器**：新增节流合并的 `tool_output` 流式事件接入 `item/commandExecution/outputDelta` 与 `item/fileChange/outputDelta`（单工具 8 KiB 安全上限防冲爆事件环），运行中的终端命令实时展示尾部输出预览，完成后回填完整 `aggregatedOutput`、`exitCode` 与 `durationMs`；点击任意操作行即可查看完整去壳命令、终端输出或 `+`/`-`/`@@` 高亮 Diff 并一键复制。
+- **历史回放与多代理工具展示统一**：Codex 历史 rollout（`function_call` / `custom_tool_call` 与对应 `*_output` 按 `call_id` 关联、`apply_patch` 文件及 Diff 提取）、`codex exec --json`、热附着 watcher 与 Pi/OMP 工具事件统一接入同一套语义分类与输出展示。
+
+---
+
 ## v0.3.8 (2026-12-07)
 
 ### 问题修复

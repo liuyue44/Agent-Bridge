@@ -221,6 +221,8 @@ func parseRPCEvent(line []byte, sessionID string) (*core.Event, string, bool, er
 		Args                  json.RawMessage `json:"args"`
 		Arguments             json.RawMessage `json:"arguments"`
 		Input                 json.RawMessage `json:"input"`
+		Result                json.RawMessage `json:"result"`
+		Output                json.RawMessage `json:"output"`
 		IsError               bool            `json:"isError"`
 		Error                 string          `json:"error"`
 		Delta                 string          `json:"delta"`
@@ -269,14 +271,32 @@ func parseRPCEvent(line []byte, sessionID string) (*core.Event, string, bool, er
 		if detail == "" {
 			detail = core.SummarizeToolArgs(raw.Input)
 		}
-		return &core.Event{Kind: core.EventToolStart, SessionID: sessionID, ToolName: name, ToolCallID: raw.ToolCallID, Text: detail}, "", false, nil
+		action := classifyPiToolAction(name)
+		command := ""
+		if action == "run" {
+			rawCmd := core.ExtractRawToolArg(raw.Args, "command", "cmd")
+			if rawCmd == "" {
+				rawCmd = core.ExtractRawToolArg(raw.Arguments, "command", "cmd")
+			}
+			if rawCmd == "" {
+				rawCmd = core.ExtractRawToolArg(raw.Input, "command", "cmd")
+			}
+			if rawCmd != "" {
+				action, name, detail, command = core.ClassifyShellCommand(rawCmd)
+			}
+		}
+		return &core.Event{Kind: core.EventToolStart, SessionID: sessionID, ToolName: name, ToolAction: action, ToolCallID: raw.ToolCallID, Text: detail, Command: command}, "", false, nil
 
 	case "tool_execution_end":
 		name := raw.ToolName
 		if name == "" {
 			name = raw.Name
 		}
-		return &core.Event{Kind: core.EventToolEnd, SessionID: sessionID, ToolName: name, ToolCallID: raw.ToolCallID, IsError: raw.IsError}, "", false, nil
+		out := extractPiToolOutput(raw.Result)
+		if out == "" {
+			out = extractPiToolOutput(raw.Output)
+		}
+		return &core.Event{Kind: core.EventToolEnd, SessionID: sessionID, ToolName: name, ToolCallID: raw.ToolCallID, Output: out, IsError: raw.IsError}, "", false, nil
 
 	case "message_end":
 		if text := extractMessageText(raw.Message); text != "" {
@@ -332,6 +352,74 @@ func extractMessageText(raw json.RawMessage) string {
 			}
 		}
 		return strings.Join(parts, "")
+	}
+	return ""
+}
+
+func classifyPiToolAction(name string) string {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	switch lower {
+	case "read", "read_file", "view", "view_file":
+		return "read"
+	case "grep", "search", "rg", "find_in_files":
+		return "search"
+	case "find", "glob", "ls", "list", "list_dir":
+		return "list"
+	case "edit", "write", "patch", "apply_patch", "write_file", "edit_file":
+		return "edit"
+	case "bash", "shell", "exec", "terminal", "command":
+		return "run"
+	case "web_search", "fetch", "web_fetch":
+		return "web"
+	}
+	switch {
+	case strings.Contains(lower, "search") || strings.Contains(lower, "grep"):
+		return "search"
+	case strings.Contains(lower, "read") || strings.Contains(lower, "view"):
+		return "read"
+	case strings.Contains(lower, "edit") || strings.Contains(lower, "write") || strings.Contains(lower, "patch"):
+		return "edit"
+	case strings.Contains(lower, "bash") || strings.Contains(lower, "shell") || strings.Contains(lower, "exec"):
+		return "run"
+	default:
+		return ""
+	}
+}
+
+func extractPiToolOutput(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var str string
+	if json.Unmarshal(raw, &str) == nil {
+		return core.TruncateUTF8(strings.TrimSpace(core.StripANSI(str)), 8<<10)
+	}
+	var obj struct {
+		Content []struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		} `json:"content"`
+		Text   string `json:"text"`
+		Output string `json:"output"`
+	}
+	if json.Unmarshal(raw, &obj) == nil {
+		if len(obj.Content) > 0 {
+			var parts []string
+			for _, c := range obj.Content {
+				if t := strings.TrimSpace(c.Text); t != "" {
+					parts = append(parts, t)
+				}
+			}
+			if len(parts) > 0 {
+				return core.TruncateUTF8(core.StripANSI(strings.Join(parts, "\n")), 8<<10)
+			}
+		}
+		if t := strings.TrimSpace(obj.Text); t != "" {
+			return core.TruncateUTF8(core.StripANSI(t), 8<<10)
+		}
+		if t := strings.TrimSpace(obj.Output); t != "" {
+			return core.TruncateUTF8(core.StripANSI(t), 8<<10)
+		}
 	}
 	return ""
 }

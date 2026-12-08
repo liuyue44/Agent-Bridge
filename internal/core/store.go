@@ -18,6 +18,7 @@ const (
 	defaultRingLimit         = 4000
 	perSessionEventLimit     = 400
 	eventTextLimit           = 16 << 10
+	toolOutputLimit          = 8 << 10
 	historyLimit             = 200
 	saveDelay                = 300 * time.Millisecond
 	currentOnboardingVersion = 1
@@ -82,15 +83,25 @@ func (s *Store) broadcastLocked() {
 	s.notifyCh = make(chan struct{})
 }
 
-func (s *Store) AppendEvent(ev Event) Event {
-	if len(ev.Text) > eventTextLimit {
-		const suffix = "\n… [truncated]"
-		end := eventTextLimit - len(suffix)
-		for end > 0 && !utf8.RuneStart(ev.Text[end]) {
-			end--
-		}
-		ev.Text = ev.Text[:end] + suffix
+func truncateUTF8Bytes(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
 	}
+	const suffix = "\n… [truncated]"
+	end := maxBytes - len(suffix)
+	if end < 0 {
+		end = 0
+	}
+	for end > 0 && !utf8.RuneStart(s[end]) {
+		end--
+	}
+	return s[:end] + suffix
+}
+
+func (s *Store) AppendEvent(ev Event) Event {
+	ev.Text = truncateUTF8Bytes(ev.Text, eventTextLimit)
+	ev.Output = truncateUTF8Bytes(ev.Output, toolOutputLimit)
+	ev.Command = truncateUTF8Bytes(ev.Command, toolOutputLimit)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.nextSeq++

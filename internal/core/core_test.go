@@ -180,6 +180,42 @@ func TestSummarizeToolArgs(t *testing.T) {
 	}
 }
 
+func TestStripShellWrapperAndClassifyCommand(t *testing.T) {
+	if got := StripShellWrapper(`/bin/zsh -lc "rg -n 'ass_outline_color|ass_color' CreateSomething/Settings"`); got != `rg -n 'ass_outline_color|ass_color' CreateSomething/Settings` {
+		t.Fatalf("StripShellWrapper zsh: got %q", got)
+	}
+	if got := StripShellWrapper(`powershell.exe -NoProfile -Command "git status"`); got != `git status` {
+		t.Fatalf("StripShellWrapper powershell: got %q", got)
+	}
+	if got := StripShellWrapper(`cmd.exe /c "dir src"`); got != `dir src` {
+		t.Fatalf("StripShellWrapper cmd: got %q", got)
+	}
+
+	act, name, sum, unwrapped := ClassifyShellCommand(`/bin/zsh -lc "rg -n 'ass_outline_color|ass_color' CreateSomething/Settings"`)
+	if act != "search" || name != "search" || !strings.Contains(sum, "ass_outline_color|ass_color") || !strings.HasPrefix(unwrapped, "rg -n") {
+		t.Fatalf("ClassifyShellCommand rg: act=%q name=%q sum=%q unwrapped=%q", act, name, sum, unwrapped)
+	}
+
+	act, name, sum, _ = ClassifyShellCommand(`/bin/bash -lc "sed -n '1,80p' Sources/SettingDetailModel.swift"`)
+	if act != "read" || name != "read" || !strings.Contains(sum, "SettingDetailModel.swift") {
+		t.Fatalf("ClassifyShellCommand sed -n: act=%q name=%q sum=%q", act, name, sum)
+	}
+
+	act, name, _, _ = ClassifyShellCommand(`/bin/zsh -lc "go test ./... > out.log"`)
+	if act != "run" || name != "shell" {
+		t.Fatalf("ClassifyShellCommand redirect must stay run: act=%q name=%q", act, name)
+	}
+
+	if got := StripANSI("\x1b[32mPASS\x1b[0m\r\nok\tpkg"); got != "PASS\nok\tpkg" {
+		t.Fatalf("StripANSI: got %q", got)
+	}
+
+	out, isErr := CleanRolloutToolOutput(json.RawMessage(`"Chunk ID: abc\nWall time: 0.12 seconds\nProcess exited with code 1\nOutput:\n\u001b[31mboom\u001b[0m\n"`), 4096)
+	if !isErr || out != "boom" {
+		t.Fatalf("CleanRolloutToolOutput: out=%q isErr=%v", out, isErr)
+	}
+}
+
 type fakeDeleterAdapter struct {
 	kind    AgentKind
 	deleted []string

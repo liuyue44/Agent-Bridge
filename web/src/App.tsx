@@ -128,12 +128,22 @@ function appendEvents(prev: Record<string, StreamEvent[]>, events: BridgeEvent[]
     const tail = existing?.at(-1);
     if (tail && ev.seq <= tail.seq) continue;
     const bucket = existing === prev[key] ? [...(existing || [])] : existing;
-    if ((ev.kind === "delta" || ev.kind === "thinking") && tail?.kind === ev.kind && tail.taskId === ev.taskId) {
+    const canMergeStream =
+      ((ev.kind === "delta" || ev.kind === "thinking") && tail?.kind === ev.kind && tail.taskId === ev.taskId) ||
+      (ev.kind === "tool_output" &&
+        tail?.kind === "tool_output" &&
+        tail.taskId === ev.taskId &&
+        tail.toolCallId === ev.toolCallId);
+    if (canMergeStream && tail) {
+      let mergedText = (tail.text || "") + (ev.text || "");
+      if (ev.kind === "tool_output" && mergedText.length > 16384) {
+        mergedText = mergedText.slice(0, 16384) + "\n… [truncated]";
+      }
       bucket[bucket.length - 1] = {
         ...tail,
         seq: ev.seq,
         firstSeq: tail.firstSeq ?? tail.seq,
-        text: (tail.text || "") + (ev.text || ""),
+        text: mergedText,
       };
     } else {
       bucket.push(ev);
@@ -173,8 +183,12 @@ function foldEventsToBlocks(
           id: `hist-t-${i}`,
           kind: "tool",
           toolName: h.toolName || "tool",
+          toolAction: h.toolAction || undefined,
           detail: h.text || undefined,
+          command: h.command || undefined,
+          output: h.output || undefined,
           done: true,
+          isError: h.isError || undefined,
           timestamp: h.timestamp || "",
         },
         h.timestamp || ""
@@ -255,13 +269,33 @@ function foldEventsToBlocks(
           id: ev.toolCallId || `s-${ev.seq}`,
           kind: "tool",
           toolName: ev.toolName || "tool",
+          toolAction: ev.toolAction || undefined,
           detail: ev.text || undefined,
+          command: ev.command || undefined,
+          output: ev.output || undefined,
           done: false,
           timestamp: ev.timestamp,
         },
         ev.timestamp,
         ev.taskId
       );
+    } else if (ev.kind === "tool_output") {
+      if (!ev.text) continue;
+      for (let bi = blocks.length - 1; bi >= 0; bi--) {
+        const blk = blocks[bi];
+        if (blk.kind !== "trace") continue;
+        let matched = false;
+        for (let si = blk.steps.length - 1; si >= 0; si--) {
+          const st = blk.steps[si];
+          if (st.kind === "tool" && (!ev.toolCallId || st.id === ev.toolCallId)) {
+            const nextOut = (st.output || "") + ev.text;
+            st.output = nextOut.length > 16384 ? nextOut.slice(0, 16384) + "\n… [truncated]" : nextOut;
+            matched = true;
+            break;
+          }
+        }
+        if (matched) break;
+      }
     } else if (ev.kind === "tool_end") {
       let updated = false;
       for (let bi = blocks.length - 1; bi >= 0 && !updated; bi--) {
@@ -272,7 +306,15 @@ function foldEventsToBlocks(
           if (st.kind === "tool" && !st.done && (!ev.toolCallId || st.id === ev.toolCallId)) {
             st.done = true;
             st.isError = ev.isError;
-            if (!st.detail && ev.text) st.detail = ev.text;
+            if (ev.toolAction) {
+              st.toolAction = ev.toolAction;
+              if (ev.toolName) st.toolName = ev.toolName;
+            }
+            if (ev.text) st.detail = ev.text;
+            if (ev.command) st.command = ev.command;
+            if (ev.output) st.output = ev.output;
+            if (typeof ev.exitCode === "number") st.exitCode = ev.exitCode;
+            if (typeof ev.durationMs === "number" && ev.durationMs > 0) st.durationMs = ev.durationMs;
             updated = true;
             break;
           }
@@ -285,7 +327,12 @@ function foldEventsToBlocks(
             id: ev.toolCallId || `e-${ev.seq}`,
             kind: "tool",
             toolName: ev.toolName || "tool",
+            toolAction: ev.toolAction || undefined,
             detail: ev.text || undefined,
+            command: ev.command || undefined,
+            output: ev.output || undefined,
+            exitCode: ev.exitCode,
+            durationMs: ev.durationMs,
             done: true,
             isError: ev.isError,
             timestamp: ev.timestamp,
@@ -494,7 +541,9 @@ function ChatTimeline({
   const tailSignal =
     tailBlock?.kind === "trace"
       ? `${tailBlock.steps.length}:${
-          tailStep?.kind === "thinking" ? tailStep.text.length : tailStep?.done ? "1" : "0"
+          tailStep?.kind === "thinking"
+            ? tailStep.text.length
+            : `${tailStep?.done ? "1" : "0"}:${tailStep?.output?.length ?? 0}`
         }`
       : tailBlock?.text?.length ?? 0;
 
@@ -779,7 +828,7 @@ export function AppView() {
   }, []);
 
   useEffect(() => {
-    const app = new App({ name: "Antigravity Agent Bridge", version: "0.3.8" }, {});
+    const app = new App({ name: "Antigravity Agent Bridge", version: "0.3.9" }, {});
     appRef.current = app;
     receivedSnapshotRef.current = false;
     let alive = true;
@@ -841,7 +890,12 @@ export function AppView() {
           if (!Array.isArray(data.events)) continue;
           const events: BridgeEvent[] = data.events;
           let split = events.length;
-          while (split > 0 && (events[split - 1].kind === "delta" || (events[split - 1].kind === "thinking" && Boolean(events[split - 1].text)))) split--;
+          while (
+            split > 0 &&
+            (events[split - 1].kind === "delta" ||
+              events[split - 1].kind === "tool_output" ||
+              (events[split - 1].kind === "thinking" && Boolean(events[split - 1].text)))
+          ) split--;
           if (split > 0) {
             pending.push(...events.slice(0, split));
             flush();
@@ -2092,7 +2146,7 @@ export function AppView() {
                               : "completed"
                         }`}
                       />
-                      <strong>v{updateInfo?.currentVersion || "0.3.8"}</strong>
+                      <strong>v{updateInfo?.currentVersion || "0.3.9"}</strong>
                       {updateInfo?.restartRequired && updateInfo.appliedVersion ? (
                         <span className="mono-metric" style={{ color: "var(--ok, #34d399)" }}>
                           已安装 v{updateInfo.appliedVersion}（请开关插件重载）

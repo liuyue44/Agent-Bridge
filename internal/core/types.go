@@ -151,6 +151,7 @@ const (
 	EventDelta         EventKind = "delta"
 	EventThinking      EventKind = "thinking"
 	EventToolStart     EventKind = "tool_start"
+	EventToolOutput    EventKind = "tool_output"
 	EventToolEnd       EventKind = "tool_end"
 	EventMessage       EventKind = "message"
 	EventTaskDone      EventKind = "task_done"
@@ -169,7 +170,12 @@ type Event struct {
 	Role       string     `json:"role,omitempty"`
 	Text       string     `json:"text,omitempty"`
 	ToolName   string         `json:"toolName,omitempty"`
+	ToolAction string         `json:"toolAction,omitempty"`
 	ToolCallID string         `json:"toolCallId,omitempty"`
+	Command    string         `json:"command,omitempty"`
+	Output     string         `json:"output,omitempty"`
+	ExitCode   *int           `json:"exitCode,omitempty"`
+	DurationMs int64          `json:"durationMs,omitempty"`
 	Images     []string       `json:"images,omitempty"`
 	IsError    bool           `json:"isError,omitempty"`
 	Meta       map[string]any `json:"meta,omitempty"`
@@ -193,10 +199,14 @@ type HotBridge interface {
 }
 
 type HistoryMessage struct {
-	Role      string    `json:"role"` // "user" | "assistant" | "thinking" | "tool"
-	Text      string    `json:"text"`
-	ToolName  string    `json:"toolName,omitempty"`
-	Timestamp time.Time `json:"timestamp,omitempty"`
+	Role       string    `json:"role"` // "user" | "assistant" | "thinking" | "tool"
+	Text       string    `json:"text"`
+	ToolName   string    `json:"toolName,omitempty"`
+	ToolAction string    `json:"toolAction,omitempty"`
+	Command    string    `json:"command,omitempty"`
+	Output     string    `json:"output,omitempty"`
+	IsError    bool      `json:"isError,omitempty"`
+	Timestamp  time.Time `json:"timestamp,omitempty"`
 }
 
 // HistoryLoader is an optional capability adapters implement to preview past transcripts.

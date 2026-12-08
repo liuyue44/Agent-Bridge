@@ -220,9 +220,9 @@ func (h *Hub) runTask(ctx context.Context, cancel context.CancelFunc, ad Adapter
 		var activity string
 		switch ev.Kind {
 		case EventToolStart:
-			activity = "执行工具: " + ev.ToolName
+			activity = formatToolActivity(ev.ToolAction, ev.ToolName, false)
 		case EventToolEnd:
-			activity = "工具完成: " + ev.ToolName
+			activity = formatToolActivity(ev.ToolAction, ev.ToolName, true)
 		case EventThinking:
 			activity = "深度思考中…"
 		case EventDelta:
@@ -591,6 +591,40 @@ func expandUserPath(p string) string {
 		return filepath.Join(home, filepath.FromSlash(p[2:]))
 	}
 	return p
+}
+
+func formatToolActivity(action, toolName string, done bool) string {
+	var verb, doneVerb string
+	switch action {
+	case "read":
+		verb, doneVerb = "正在读取文件…", "已读取文件"
+	case "search":
+		verb, doneVerb = "正在搜索代码…", "已完成搜索"
+	case "list":
+		verb, doneVerb = "正在浏览目录…", "已浏览目录"
+	case "edit":
+		verb, doneVerb = "正在修改文件…", "已修改文件"
+	case "run":
+		verb, doneVerb = "正在执行命令…", "命令已完成"
+	case "web":
+		verb, doneVerb = "正在联网搜索…", "已完成联网搜索"
+	case "image":
+		verb, doneVerb = "正在生成图片…", "图片已生成"
+	case "agent":
+		verb, doneVerb = "子代理执行中…", "子代理已完成"
+	default:
+		if toolName == "" {
+			toolName = "工具"
+		}
+		if done {
+			return "工具完成: " + toolName
+		}
+		return "执行工具: " + toolName
+	}
+	if done {
+		return doneVerb
+	}
+	return verb
 }
 
 func trimTitle(s string) string {

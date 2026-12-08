@@ -85,6 +85,7 @@ export interface BridgeEvent {
     | "delta"
     | "thinking"
     | "tool_start"
+    | "tool_output"
     | "tool_end"
     | "message"
     | "task_done"
@@ -97,7 +98,12 @@ export interface BridgeEvent {
   role?: string;
   text?: string;
   toolName?: string;
+  toolAction?: string;
   toolCallId?: string;
+  command?: string;
+  output?: string;
+  exitCode?: number;
+  durationMs?: number;
   images?: string[];
   isError?: boolean;
 }
@@ -136,6 +142,10 @@ export interface HistoryMessage {
   role: "user" | "assistant" | "thinking" | "tool";
   text: string;
   toolName?: string;
+  toolAction?: string;
+  command?: string;
+  output?: string;
+  isError?: boolean;
   timestamp?: string;
 }
 

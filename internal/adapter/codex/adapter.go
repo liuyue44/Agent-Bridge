@@ -276,12 +276,19 @@ func parseExecEventLine(line []byte, curSessionID string, emit core.EmitFunc) (s
 			Message string `json:"message"`
 		} `json:"error"`
 		Item *struct {
-			ID      string `json:"id"`
-			Type    string `json:"type"`
-			Text    string `json:"text"`
-			Command string `json:"command"`
-			Tool    string `json:"tool"`
-			Status  string `json:"status"`
+			ID               string `json:"id"`
+			Type             string `json:"type"`
+			Text             string `json:"text"`
+			Command          string `json:"command"`
+			AggregatedOutput string `json:"aggregated_output"`
+			ExitCode         *int   `json:"exit_code"`
+			Query            string `json:"query"`
+			Tool             string `json:"tool"`
+			Status           string `json:"status"`
+			Changes          []struct {
+				Path string `json:"path"`
+				Kind string `json:"kind"`
+			} `json:"changes"`
 		} `json:"item"`
 	}
 	if json.Unmarshal(line, &raw) != nil {
@@ -297,9 +304,22 @@ func parseExecEventLine(line []byte, curSessionID string, emit core.EmitFunc) (s
 	case "item.started":
 		if raw.Item != nil && emit != nil {
 			switch raw.Item.Type {
-			case "command_execution", "mcp_tool_call", "web_search":
-				name := firstNonEmpty(raw.Item.Tool, raw.Item.Type)
-				emit(core.Event{Kind: core.EventToolStart, SessionID: sessID, ToolName: name, ToolCallID: raw.Item.ID, Text: raw.Item.Command})
+			case "command_execution":
+				action, name, summary, unwrapped := core.ClassifyShellCommand(raw.Item.Command)
+				emit(core.Event{Kind: core.EventToolStart, SessionID: sessID, ToolName: name, ToolAction: action, ToolCallID: raw.Item.ID, Text: summary, Command: unwrapped})
+			case "file_change":
+				paths := make([]string, 0, len(raw.Item.Changes))
+				for _, ch := range raw.Item.Changes {
+					if ch.Path != "" {
+						paths = append(paths, ch.Path)
+					}
+				}
+				emit(core.Event{Kind: core.EventToolStart, SessionID: sessID, ToolName: "edit", ToolAction: "edit", ToolCallID: raw.Item.ID, Text: core.ShortFileList(paths, 3)})
+			case "mcp_tool_call":
+				name := firstNonEmpty(raw.Item.Tool, "mcp")
+				emit(core.Event{Kind: core.EventToolStart, SessionID: sessID, ToolName: name, ToolAction: "mcp", ToolCallID: raw.Item.ID})
+			case "web_search":
+				emit(core.Event{Kind: core.EventToolStart, SessionID: sessID, ToolName: "web_search", ToolAction: "web", ToolCallID: raw.Item.ID, Text: core.CompactOneLine(raw.Item.Query, 160)})
 			}
 		}
 	case "item.completed":
@@ -316,13 +336,55 @@ func parseExecEventLine(line []byte, curSessionID string, emit core.EmitFunc) (s
 				if raw.Item.Text != "" && emit != nil {
 					emit(core.Event{Kind: core.EventThinking, SessionID: sessID, Text: raw.Item.Text})
 				}
-			case "command_execution", "mcp_tool_call", "web_search":
+			case "command_execution":
 				if emit != nil {
-					name := firstNonEmpty(raw.Item.Tool, raw.Item.Type)
+					action, name, summary, unwrapped := core.ClassifyShellCommand(raw.Item.Command)
+					out := core.TruncateUTF8(strings.TrimSpace(core.StripANSI(raw.Item.AggregatedOutput)), appToolOutputCap)
+					isErr := raw.Item.Status == "failed" || (raw.Item.ExitCode != nil && *raw.Item.ExitCode != 0)
 					emit(core.Event{
 						Kind:       core.EventToolEnd,
 						SessionID:  sessID,
 						ToolName:   name,
+						ToolAction: action,
+						ToolCallID: raw.Item.ID,
+						Text:       summary,
+						Command:    unwrapped,
+						Output:     out,
+						ExitCode:   raw.Item.ExitCode,
+						IsError:    isErr,
+					})
+				}
+			case "file_change":
+				if emit != nil {
+					paths := make([]string, 0, len(raw.Item.Changes))
+					for _, ch := range raw.Item.Changes {
+						if ch.Path != "" {
+							paths = append(paths, ch.Path)
+						}
+					}
+					emit(core.Event{
+						Kind:       core.EventToolEnd,
+						SessionID:  sessID,
+						ToolName:   "edit",
+						ToolAction: "edit",
+						ToolCallID: raw.Item.ID,
+						Text:       core.ShortFileList(paths, 3),
+						IsError:    raw.Item.Status == "failed",
+					})
+				}
+			case "mcp_tool_call", "web_search":
+				if emit != nil {
+					action := "mcp"
+					name := firstNonEmpty(raw.Item.Tool, raw.Item.Type)
+					if raw.Item.Type == "web_search" {
+						action = "web"
+						name = "web_search"
+					}
+					emit(core.Event{
+						Kind:       core.EventToolEnd,
+						SessionID:  sessID,
+						ToolName:   name,
+						ToolAction: action,
 						ToolCallID: raw.Item.ID,
 						IsError:    raw.Item.Status == "failed",
 					})
