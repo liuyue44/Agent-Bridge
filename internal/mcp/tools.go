@@ -2,9 +2,12 @@ package mcp
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -161,8 +164,58 @@ type boardCatalog struct {
 
 const boardWarmupTimeout = 10 * time.Second
 
+func newInstanceID() string {
+	var b [6]byte
+	_, _ = rand.Read(b[:])
+	return hex.EncodeToString(b[:])
+}
+
+func isSimpleShellToken(goos, s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isAlphaNum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+		if !isAlphaNum && c != '_' && c != '-' && c != '.' && c != '/' && c != ':' && !(goos == "windows" && c == '\\') {
+			return false
+		}
+	}
+	return true
+}
+
+func formatShellArg(goos, arg string) string {
+	if isSimpleShellToken(goos, arg) {
+		return arg
+	}
+	if goos == "windows" {
+		return `'` + strings.ReplaceAll(arg, `'`, `''`) + `'`
+	}
+	return `'` + strings.ReplaceAll(arg, `'`, `'\''`) + `'`
+}
+
+func formatWaitCommand(goos, exePath, pipeEndpoint string, waitTimeout int, taskID string) string {
+	var cmd string
+	if isSimpleShellToken(goos, exePath) {
+		cmd = exePath
+	} else if goos == "windows" {
+		cmd = `& ` + formatShellArg(goos, exePath)
+	} else {
+		cmd = formatShellArg(goos, exePath)
+	}
+	cmd += " wait"
+	if pipeEndpoint != "" {
+		cmd += " --pipe " + formatShellArg(goos, pipeEndpoint)
+	}
+	if waitTimeout != core.DefaultWaitTimeoutSec {
+		cmd += fmt.Sprintf(" --timeout %d", waitTimeout)
+	}
+	return cmd + " " + taskID
+}
+
 func RegisterBridgeTools(s *Server, hub *core.Hub, upd *updater.Manager) {
 	exePath, _ := os.Executable()
+	instanceID := newInstanceID()
 	var catalog atomic.Pointer[boardCatalog]
 	var catalogMu sync.Mutex
 	var refreshingSessions atomic.Bool
@@ -235,6 +288,7 @@ func RegisterBridgeTools(s *Server, hub *core.Hub, upd *updater.Manager) {
 		seq := hub.Store.LatestSeq()
 		stateVer, sessions, tasks := hub.Store.StateSince(0, 60)
 		snap := map[string]any{
+			"instanceId":      instanceID,
 			"focusSessionKey": focusKey,
 			"seq":             seq,
 			"stateVersion":    stateVer,
@@ -351,10 +405,6 @@ func RegisterBridgeTools(s *Server, hub *core.Hub, upd *updater.Manager) {
 			if waitTimeout <= 0 {
 				waitTimeout = core.DefaultWaitTimeoutSec
 			}
-			waitCmd := fmt.Sprintf(`"%s" wait %s`, exePath, task.ID)
-			if waitTimeout != core.DefaultWaitTimeoutSec {
-				waitCmd = fmt.Sprintf(`"%s" wait --timeout %d %s`, exePath, waitTimeout, task.ID)
-			}
 			payload := map[string]any{
 				"taskId":         task.ID,
 				"agent":          task.Agent,
@@ -363,8 +413,12 @@ func RegisterBridgeTools(s *Server, hub *core.Hub, upd *updater.Manager) {
 				"mode":           task.Mode,
 				"status":         task.Status,
 				"reusedSession":  task.ReusedSession,
-				"waitCommand":    waitCmd,
 				"waitTimeoutSec": waitTimeout,
+			}
+			if s.WaitUnavailable {
+				payload["waitUnavailable"] = true
+			} else {
+				payload["waitCommand"] = formatWaitCommand(runtime.GOOS, exePath, s.WaitEndpoint, waitTimeout, task.ID)
 			}
 			if task.AutoReused {
 				payload["autoReused"] = true
@@ -432,6 +486,9 @@ func RegisterBridgeTools(s *Server, hub *core.Hub, upd *updater.Manager) {
 				in.Limit = defaultModelSessionLimit
 			}
 			list := hub.RefreshSessions(ctx, in.Agent, in.Limit)
+			if len(list) > in.Limit {
+				list = list[:in.Limit]
+			}
 			b, _ := json.Marshal(toModelSessions(list))
 			return TextResult(string(b), nil), nil
 		},
@@ -599,6 +656,7 @@ func RegisterBridgeTools(s *Server, hub *core.Hub, upd *updater.Manager) {
 			events, latest := hub.Store.WaitUpdates(waitCtx, in.Cursor, in.SessionKey, 200, in.StateVersion)
 			nextVer, sessions, tasks := hub.Store.StateSince(in.StateVersion, 60)
 			out := map[string]any{
+				"instanceId":   instanceID,
 				"cursor":       latest,
 				"stateVersion": nextVer,
 				"events":       events,

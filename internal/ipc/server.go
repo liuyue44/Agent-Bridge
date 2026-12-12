@@ -168,7 +168,12 @@ func (s *Server) handleWait(p *peer, scan *bufio.Scanner) {
 			p.cancel()
 		}()
 		ctx := p.ctx
-		if req.TimeoutSec > 0 {
+		if req.TimeoutMs > 0 {
+			ms := min(req.TimeoutMs, int64((1<<63-1)/time.Millisecond))
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(ctx, time.Duration(ms)*time.Millisecond)
+			defer cancel()
+		} else if req.TimeoutSec > 0 {
 			secs := min(int64(req.TimeoutSec), int64((1<<63-1)/time.Second))
 			var cancel context.CancelFunc
 			ctx, cancel = context.WithTimeout(ctx, time.Duration(secs)*time.Second)

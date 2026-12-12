@@ -29,6 +29,8 @@ type Profile struct {
 	ModelsMode          string // "pi_table" or "omp_json"
 	ReadOnlyTools       string
 	SupportsAutoApprove bool
+	UsesSettledEvent    bool
+	SupportsNoExtMCP    bool
 }
 
 type Adapter struct {
@@ -67,6 +69,17 @@ func New(profile Profile, hot core.HotBridge) *Adapter {
 	return a
 }
 
+func resolvePISessionsDir(home string) string {
+	if custom := strings.TrimSpace(os.Getenv("PI_CODING_AGENT_SESSION_DIR")); custom != "" {
+		return custom
+	}
+	agentDir := strings.TrimSpace(os.Getenv("PI_CODING_AGENT_DIR"))
+	if agentDir == "" {
+		agentDir = filepath.Join(home, ".pi", "agent")
+	}
+	return filepath.Join(agentDir, "sessions")
+}
+
 func NewPI(hot core.HotBridge) *Adapter {
 	home, _ := os.UserHomeDir()
 	var binNames, extraPaths []string
@@ -80,14 +93,16 @@ func NewPI(hot core.HotBridge) *Adapter {
 		extraPaths = unixExtraBinPaths(home, "pi")
 	}
 	return New(Profile{
-		Kind:          core.AgentPI,
-		DisplayName:   "Pi",
-		BinaryNames:   binNames,
-		ExtraPaths:    extraPaths,
-		SessionsDir:   filepath.Join(home, ".pi", "agent", "sessions"),
-		ResumeFlag:    "--session",
-		ModelsMode:    "pi_table",
-		ReadOnlyTools: "read,grep,find,ls",
+		Kind:             core.AgentPI,
+		DisplayName:      "Pi",
+		BinaryNames:      binNames,
+		ExtraPaths:       extraPaths,
+		SessionsDir:      resolvePISessionsDir(home),
+		ResumeFlag:       "--session",
+		ModelsMode:       "pi_table",
+		ReadOnlyTools:    "read,grep,find,ls",
+		UsesSettledEvent: true,
+		SupportsNoExtMCP: true,
 	}, hot)
 }
 
@@ -155,7 +170,10 @@ func (a *Adapter) probeHealth(ctx context.Context) (string, string, error) {
 	if err != nil {
 		return "", "", fmt.Errorf("%s CLI not found", a.profile.Kind)
 	}
-	out, _ := runQuickCmd(ctx, bin, "--version")
+	out, runErr := runQuickCmd(ctx, bin, "--version")
+	if runErr != nil {
+		return "", bin, fmt.Errorf("%s CLI failed health check: %w", a.profile.Kind, runErr)
+	}
 	ver := strings.TrimSpace(strings.Split(string(out), "\n")[0])
 	return ver, bin, nil
 }
@@ -218,8 +236,13 @@ func (a *Adapter) LoadHistory(ctx context.Context, sessionID string, limit int) 
 }
 
 func (a *Adapter) Dispatch(ctx context.Context, req core.DispatchRequest, emit core.EmitFunc) (string, string, error) {
-	// Route directly to a live hot-attached TUI session if requested or already connected.
-	if a.hot != nil && req.SessionID != "" && (req.AttachHot || a.hot.HasHotSession(a.profile.Kind, req.SessionID)) {
+	normSandbox := strings.ToLower(strings.TrimSpace(req.Sandbox))
+	if normSandbox == "" {
+		normSandbox = "read-only"
+	}
+	// Route directly to a live hot-attached TUI session if explicitly requested,
+	// or already connected (never silently hijack a read-only task into an unconstrained hot TUI).
+	if a.hot != nil && req.SessionID != "" && (req.AttachHot || (normSandbox != "read-only" && a.hot.HasHotSession(a.profile.Kind, req.SessionID))) {
 		if a.hot.HasHotSession(a.profile.Kind, req.SessionID) {
 			text, err := a.hot.DispatchHot(ctx, a.profile.Kind, req.SessionID, req.TaskID, req.Prompt, req.DeliverAs, emit)
 			return req.SessionID, text, err
@@ -273,10 +296,78 @@ func cleanConfigCwd(cwd string) string {
 	return cleaned
 }
 
+func validateReadOnlyTools(requested []string, allowedCSV string) (string, error) {
+	allowed := make(map[string]struct{})
+	for _, t := range strings.Split(allowedCSV, ",") {
+		if name := strings.ToLower(strings.TrimSpace(t)); name != "" {
+			allowed[name] = struct{}{}
+		}
+	}
+	if len(requested) == 0 {
+		return allowedCSV, nil
+	}
+	var filtered []string
+	for _, raw := range requested {
+		for _, part := range strings.Split(raw, ",") {
+			name := strings.ToLower(strings.TrimSpace(part))
+			if name == "" {
+				continue
+			}
+			if _, ok := allowed[name]; !ok {
+				return "", fmt.Errorf("tool %q is not permitted in read-only sandbox (allowed: %s)", strings.TrimSpace(part), allowedCSV)
+			}
+			filtered = append(filtered, name)
+		}
+	}
+	if len(filtered) == 0 {
+		return allowedCSV, nil
+	}
+	return strings.Join(filtered, ","), nil
+}
+
+func (a *Adapter) buildLaunchArgs(req core.DispatchRequest, normSandbox, resumeTarget string) ([]string, error) {
+	args := []string{"--mode", "rpc"}
+	if resumeTarget != "" {
+		args = append(args, a.profile.ResumeFlag, resumeTarget)
+	}
+	if req.Model != "" {
+		args = append(args, "--model", req.Model)
+	}
+	if req.ReasoningEffort != "" {
+		args = append(args, "--thinking", req.ReasoningEffort)
+	}
+	if normSandbox == "read-only" && a.profile.ReadOnlyTools != "" {
+		toolsArg, err := validateReadOnlyTools(req.Tools, a.profile.ReadOnlyTools)
+		if err != nil {
+			return nil, err
+		}
+		args = append(args, "--tools", toolsArg)
+		if a.profile.SupportsNoExtMCP {
+			args = append(args, "--no-extensions", "--no-mcp")
+		}
+	} else if len(req.Tools) > 0 {
+		args = append(args, "--tools", strings.Join(req.Tools, ","))
+	}
+	if a.profile.SupportsAutoApprove {
+		switch normSandbox {
+		case "danger-full-access":
+			args = append(args, "--approval-mode", "yolo")
+		case "workspace-write":
+			args = append(args, "--approval-mode", "write")
+		}
+	}
+	return args, nil
+}
+
 func (a *Adapter) acquireSession(ctx context.Context, req core.DispatchRequest) (*rpcSession, bool, error) {
 	normSandbox := strings.ToLower(strings.TrimSpace(req.Sandbox))
 	if normSandbox == "" {
 		normSandbox = "read-only"
+	}
+	if normSandbox == "read-only" && a.profile.ReadOnlyTools != "" {
+		if _, err := validateReadOnlyTools(req.Tools, a.profile.ReadOnlyTools); err != nil {
+			return nil, false, err
+		}
 	}
 	wantCfg := rpcLaunchConfig{
 		sandbox:    normSandbox,
@@ -296,7 +387,7 @@ func (a *Adapter) acquireSession(ctx context.Context, req core.DispatchRequest) 
 		a.mu.Unlock()
 
 		if existing != nil && existing.touch() {
-			if existing.cfg.compatibleWith(wantCfg) {
+			if existing.cfgCompatibleWith(wantCfg) {
 				return existing, false, nil
 			}
 			if existing.hasActiveTurn() {
@@ -316,33 +407,6 @@ func (a *Adapter) acquireSession(ctx context.Context, req core.DispatchRequest) 
 		return nil, false, fmt.Errorf("%s CLI not found: %w", a.profile.Kind, err)
 	}
 
-	buildArgs := func(resumeTarget string) []string {
-		args := []string{"--mode", "rpc"}
-		if resumeTarget != "" {
-			args = append(args, a.profile.ResumeFlag, resumeTarget)
-		}
-		if req.Model != "" {
-			args = append(args, "--model", req.Model)
-		}
-		if req.ReasoningEffort != "" {
-			args = append(args, "--thinking", req.ReasoningEffort)
-		}
-		if len(req.Tools) > 0 {
-			args = append(args, "--tools", strings.Join(req.Tools, ","))
-		} else if normSandbox == "read-only" && a.profile.ReadOnlyTools != "" {
-			args = append(args, "--tools", a.profile.ReadOnlyTools)
-		}
-		if a.profile.SupportsAutoApprove {
-			switch normSandbox {
-			case "danger-full-access":
-				args = append(args, "--approval-mode", "yolo")
-			case "workspace-write":
-				args = append(args, "--approval-mode", "write")
-			}
-		}
-		return args
-	}
-
 	knownSessID := req.SessionID
 	resumeTarget := ""
 	fellBackNew := false
@@ -359,11 +423,19 @@ func (a *Adapter) acquireSession(ctx context.Context, req core.DispatchRequest) 
 		}
 	}
 
-	sess, err := startRPCSession(ctx, bin, buildArgs(resumeTarget), req.Cwd, knownSessID, req.MemoryLimitMB)
+	launchArgs, err := a.buildLaunchArgs(req, normSandbox, resumeTarget)
+	if err != nil {
+		return nil, false, err
+	}
+	sess, err := startRPCSession(ctx, bin, launchArgs, req.Cwd, knownSessID, req.MemoryLimitMB, a.profile.UsesSettledEvent)
 	if err != nil && resumeTarget != "" && req.AutoReused && ctx.Err() == nil && isMissingSessionFileError(err) {
 		knownSessID = ""
 		fellBackNew = true
-		sess, err = startRPCSession(ctx, bin, buildArgs(""), req.Cwd, "", req.MemoryLimitMB)
+		freshArgs, argErr := a.buildLaunchArgs(req, normSandbox, "")
+		if argErr != nil {
+			return nil, false, argErr
+		}
+		sess, err = startRPCSession(ctx, bin, freshArgs, req.Cwd, "", req.MemoryLimitMB, a.profile.UsesSettledEvent)
 	}
 	if err != nil {
 		return nil, false, err
@@ -480,9 +552,26 @@ func (a *Adapter) Control(ctx context.Context, sessionID string, act core.Contro
 		}
 		return nil
 	case "set_model":
-		if act.Model != "" {
-			provider, modelID, hasSlash := strings.Cut(act.Model, "/")
-			payload := map[string]any{"type": "set_model", "modelId": act.Model}
+		resolvedModel := strings.TrimSpace(act.Model)
+		if resolvedModel != "" {
+			provider, modelID, hasSlash := strings.Cut(resolvedModel, "/")
+			if !hasSlash {
+				if models, listErr := a.ListModels(ctx, false); listErr == nil {
+					var matched []core.ModelInfo
+					for _, m := range models {
+						if strings.EqualFold(m.ID, resolvedModel) && m.Provider != "" {
+							matched = append(matched, m)
+						}
+					}
+					if len(matched) == 1 {
+						provider, modelID, hasSlash = matched[0].Provider, matched[0].ID, true
+						resolvedModel = matched[0].Selector
+					} else if len(matched) > 1 {
+						return fmt.Errorf("ambiguous model %q across multiple providers; specify provider/model", resolvedModel)
+					}
+				}
+			}
+			payload := map[string]any{"type": "set_model", "modelId": resolvedModel}
 			if hasSlash {
 				payload["provider"] = provider
 				payload["modelId"] = modelID
@@ -492,9 +581,17 @@ func (a *Adapter) Control(ctx context.Context, sessionID string, act core.Contro
 			} else if !resp.Success {
 				return errors.New(resp.Error)
 			}
+			sess.updateConfig(resolvedModel, "")
 		}
 		if act.Reasoning != "" {
-			_, _ = sess.call(ctx, map[string]any{"type": "set_thinking_level", "level": act.Reasoning})
+			resp, err := sess.call(ctx, map[string]any{"type": "set_thinking_level", "level": act.Reasoning})
+			if err != nil {
+				return err
+			}
+			if !resp.Success {
+				return errors.New(resp.Error)
+			}
+			sess.updateConfig("", act.Reasoning)
 		}
 		return nil
 	default:

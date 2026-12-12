@@ -21,6 +21,13 @@ type Status struct {
 	Path      string         `json:"path"`
 }
 
+func piAgentDir(home string) string {
+	if custom := strings.TrimSpace(os.Getenv("PI_CODING_AGENT_DIR")); custom != "" {
+		return custom
+	}
+	return filepath.Join(home, ".pi", "agent")
+}
+
 func targetPath(agent core.AgentKind) (string, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
@@ -28,7 +35,7 @@ func targetPath(agent core.AgentKind) (string, error) {
 	}
 	switch agent {
 	case core.AgentPI:
-		return filepath.Join(home, ".pi", "agent", "extensions", extFileName), nil
+		return filepath.Join(piAgentDir(home), "extensions", extFileName), nil
 	case core.AgentOMP:
 		return filepath.Join(home, ".omp", "agent", "extensions", extFileName), nil
 	default:

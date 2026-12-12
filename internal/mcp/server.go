@@ -57,6 +57,9 @@ type rpcError struct {
 }
 
 type Server struct {
+	WaitEndpoint    string
+	WaitUnavailable bool
+
 	name      string
 	version   string
 	htmlFn    func() string

@@ -18,14 +18,18 @@ import (
 	"github.com/antigravity/agent-bridge/internal/proclimit"
 )
 
+type activeTurn struct {
+	cancel context.CancelFunc
+}
+
 type Adapter struct {
 	models   modelCache
 	rollouts rolloutCache
 	health   core.HealthCache
 
 	mu     sync.Mutex
-	active map[string]context.CancelFunc // sessionID -> cancel active turn
-	guards map[string]*proclimit.Guard   // sessionID -> per-session Job Object
+	active map[string]*activeTurn      // sessionID -> active turn handle
+	guards map[string]*proclimit.Guard // sessionID -> per-session Job Object
 }
 
 var (
@@ -36,7 +40,7 @@ var (
 
 func New() *Adapter {
 	return &Adapter{
-		active: make(map[string]context.CancelFunc),
+		active: make(map[string]*activeTurn),
 		guards: make(map[string]*proclimit.Guard),
 	}
 }
@@ -128,8 +132,8 @@ func (a *Adapter) dispatchHotQueue(ctx context.Context, bin string, req core.Dis
 	}
 
 	runCtx, cancel := context.WithCancel(ctx)
-	a.track(req.SessionID, cancel)
-	defer a.untrack(req.SessionID, cancel)
+	turnHandle := a.track(req.SessionID, cancel)
+	defer func() { a.untrack(req.SessionID, turnHandle) }()
 
 	text, err := WatchRolloutTurn(runCtx, watchPath, startOffset, req.SessionID, emit)
 	return req.SessionID, text, err
@@ -184,8 +188,8 @@ func (a *Adapter) dispatchManagedExec(ctx context.Context, bin string, req core.
 	if trackKey == "" {
 		trackKey = req.TaskID
 	}
-	a.track(trackKey, cancel)
-	defer a.untrack(trackKey, cancel)
+	turnHandle := a.track(trackKey, cancel)
+	defer func() { a.untrack(trackKey, turnHandle) }()
 
 	cmd := exec.CommandContext(runCtx, bin, args...)
 	proclimit.ConfigureCmd(cmd)
@@ -211,7 +215,7 @@ func (a *Adapter) dispatchManagedExec(ctx context.Context, bin string, req core.
 		_ = guard.Attach(cmd.Process.Pid)
 		a.trackGuard(trackKey, guard)
 		defer func() {
-			a.untrackGuard(trackKey)
+			a.untrackGuard(trackKey, guard)
 			_ = guard.Close()
 		}()
 	}
@@ -229,11 +233,11 @@ func (a *Adapter) dispatchManagedExec(ctx context.Context, bin string, req core.
 		}
 		newSess, msg, parseErr := parseExecEventLine(line, sessID, emit)
 		if newSess != "" && newSess != sessID {
-			a.untrack(trackKey, cancel)
-			a.untrackGuard(trackKey)
+			a.untrack(trackKey, turnHandle)
+			a.untrackGuard(trackKey, guard)
 			sessID = newSess
 			trackKey = sessID
-			a.track(trackKey, cancel)
+			a.trackHandle(trackKey, turnHandle)
 			if guard != nil {
 				a.trackGuard(trackKey, guard)
 			}
@@ -245,7 +249,23 @@ func (a *Adapter) dispatchManagedExec(ctx context.Context, bin string, req core.
 			streamErr = parseErr
 		}
 	}
+	scanErr := scanner.Err()
+	if scanErr != nil {
+		// Stop the child tree and close stdout before Wait so an oversized JSON line
+		// (> 4 MiB) never deadlocks the child on a full stdout pipe.
+		cancel()
+		if guard != nil {
+			_ = guard.Close()
+		}
+		_ = stdout.Close()
+	}
 	waitErr := cmd.Wait()
+	if ctx.Err() != nil {
+		return sessID, lastMsg, ctx.Err()
+	}
+	if scanErr != nil {
+		return sessID, lastMsg, fmt.Errorf("codex exec stream error: %w", scanErr)
+	}
 	if runCtx.Err() != nil {
 		return sessID, lastMsg, runCtx.Err()
 	}
@@ -403,13 +423,13 @@ func parseExecEventLine(line []byte, curSessionID string, emit core.EmitFunc) (s
 func (a *Adapter) Control(_ context.Context, sessionID string, act core.ControlAction) error {
 	if act.Action == "abort" {
 		a.mu.Lock()
-		cancel := a.active[sessionID]
+		turn := a.active[sessionID]
 		guard := a.guards[sessionID]
 		a.mu.Unlock()
 		// Cancel context BEFORE terminating the process tree so dispatch loops observe
 		// runCtx.Err() == context.Canceled instead of mistaking EOF for normal completion.
-		if cancel != nil {
-			cancel()
+		if turn != nil {
+			turn.cancel()
 		}
 		if guard != nil {
 			_ = guard.Close()
@@ -446,8 +466,8 @@ func (a *Adapter) Close() error {
 		_ = g.Close()
 		delete(a.guards, k)
 	}
-	for k, cancel := range a.active {
-		cancel()
+	for k, turn := range a.active {
+		turn.cancel()
 		delete(a.active, k)
 	}
 	return nil
@@ -556,20 +576,30 @@ func (a *Adapter) trackGuard(key string, g *proclimit.Guard) {
 	a.mu.Unlock()
 }
 
-func (a *Adapter) untrackGuard(key string) {
+func (a *Adapter) untrackGuard(key string, g *proclimit.Guard) {
 	a.mu.Lock()
-	delete(a.guards, key)
+	if g == nil || a.guards[key] == g {
+		delete(a.guards, key)
+	}
 	a.mu.Unlock()
 }
 
-func (a *Adapter) track(key string, cancel context.CancelFunc) {
+func (a *Adapter) track(key string, cancel context.CancelFunc) *activeTurn {
+	h := &activeTurn{cancel: cancel}
+	a.trackHandle(key, h)
+	return h
+}
+
+func (a *Adapter) trackHandle(key string, h *activeTurn) {
 	a.mu.Lock()
-	a.active[key] = cancel
+	a.active[key] = h
 	a.mu.Unlock()
 }
 
-func (a *Adapter) untrack(key string, _ context.CancelFunc) {
+func (a *Adapter) untrack(key string, h *activeTurn) {
 	a.mu.Lock()
-	delete(a.active, key)
+	if h == nil || a.active[key] == h {
+		delete(a.active, key)
+	}
 	a.mu.Unlock()
 }

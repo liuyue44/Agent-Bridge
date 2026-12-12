@@ -4,6 +4,7 @@ package updater
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"sync"
@@ -49,6 +50,10 @@ func acquireDirLock(ctx context.Context, pluginDir string, blocking bool) (func(
 		if !blocking {
 			_ = f.Close()
 			return nil, false, nil
+		}
+		if !errors.Is(lockErr, windows.ERROR_LOCK_VIOLATION) {
+			_ = f.Close()
+			return nil, false, lockErr
 		}
 		select {
 		case <-ctx.Done():

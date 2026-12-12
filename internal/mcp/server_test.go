@@ -224,4 +224,45 @@ func TestAppOnboardingDismissFlow(t *testing.T) {
 	if r6["focusSessionKey"] != "pi:pending-tsk_mig" {
 		t.Fatalf("expected cross-agent pending key to stay untouched, got %#v", r6)
 	}
+	if id, _ := r1["instanceId"].(string); id == "" {
+		t.Fatalf("expected non-empty instanceId in app_snapshot, got %#v", r1["instanceId"])
+	}
+}
+
+func TestFormatWaitCommandAndSessionLimit(t *testing.T) {
+	if got := formatWaitCommand("windows", `C:\Users\20642\bin\agent-bridge.exe`, "", core.DefaultWaitTimeoutSec, "tsk_1"); got != `C:\Users\20642\bin\agent-bridge.exe wait tsk_1` {
+		t.Fatalf("unexpected clean Windows waitCommand: %q", got)
+	}
+	if got := formatWaitCommand("windows", `C:\Users\John Doe\bin\agent-bridge.exe`, `\\.\pipe\bridge-9`, 600, "tsk_2"); got != `& 'C:\Users\John Doe\bin\agent-bridge.exe' wait --pipe \\.\pipe\bridge-9 --timeout 600 tsk_2` {
+		t.Fatalf("unexpected spaced Windows waitCommand: %q", got)
+	}
+	if got := formatWaitCommand("darwin", `/Users/a $b/agent-bridge`, `/tmp/my sock.sock`, core.DefaultWaitTimeoutSec, "tsk_3"); got != `'/Users/a $b/agent-bridge' wait --pipe '/tmp/my sock.sock' tsk_3` {
+		t.Fatalf("unexpected Unix waitCommand: %q", got)
+	}
+
+	store := core.NewStore("")
+	store.UpsertSession(core.SessionInfo{Key: "codex:s1", Agent: core.AgentCodex, SessionID: "s1", Mode: core.ModeHistory})
+	store.UpsertSession(core.SessionInfo{Key: "codex:s2", Agent: core.AgentCodex, SessionID: "s2", Mode: core.ModeHistory})
+	hub := core.NewHub(core.NewRegistry(), store)
+	srv := NewServer("test-bridge", "0.3.12", func() string { return "" })
+	RegisterBridgeTools(srv, hub, nil)
+
+	var out bytes.Buffer
+	line := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"agent_list_sessions","arguments":{"limit":1}}}` + "\n"
+	if err := srv.Serve(context.Background(), strings.NewReader(line), &out); err != nil {
+		t.Fatalf("serve error: %v", err)
+	}
+	var resp struct {
+		Result ToolResult `json:"result"`
+	}
+	if err := json.Unmarshal(bytes.TrimSpace(out.Bytes()), &resp); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	var listed []modelSessionSummary
+	if err := json.Unmarshal([]byte(resp.Result.Content[0].Text), &listed); err != nil {
+		t.Fatalf("unmarshal sessions: %v", err)
+	}
+	if len(listed) != 1 {
+		t.Fatalf("expected agent_list_sessions(limit=1) to return 1 session, got %d", len(listed))
+	}
 }

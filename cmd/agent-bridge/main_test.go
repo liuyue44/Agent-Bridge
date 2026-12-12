@@ -1,6 +1,8 @@
 package main
 
 import (
+	"flag"
+	"slices"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -8,6 +10,16 @@ import (
 	"github.com/antigravity/agent-bridge/internal/core"
 	"github.com/antigravity/agent-bridge/internal/ipc"
 )
+
+func TestWaitTimeoutAfterTaskID(t *testing.T) {
+	fs := flag.NewFlagSet("wait", flag.ContinueOnError)
+	timeout := fs.Int("timeout", defaultWaitTimeoutSec, "")
+	mode := fs.String("mode", "all", "")
+	ids := parseWaitArgs(fs, []string{"--mode", "any", "t1", "t2", "--timeout", "600"})
+	if *timeout != 600 || *mode != "any" || !slices.Equal(ids, []string{"t1", "t2"}) {
+		t.Fatalf("timeout=%d mode=%q ids=%v", *timeout, *mode, ids)
+	}
+}
 
 func TestFormatWaitOutputCompactAndTruncate(t *testing.T) {
 	longResult := strings.Repeat("汉", 600) + "END"

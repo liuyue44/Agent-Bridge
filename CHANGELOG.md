@@ -2,6 +2,24 @@
 
 本文件记录 **Antigravity Agent Bridge** 各版本的主要功能更新与问题修复。
 
+## v0.3.12 (2026-12-12)
+
+### 核心修复与跨平台加固
+- **彻底修复 `agent-bridge wait` 唤醒僵死与超时不退出（Windows / macOS / Linux）**：
+  - `parseWaitArgs` 支持在 `<task_id>` 后追加 `--timeout` / `--mode` 等参数，消除 Go 标准 `flag` 把尾部 `--timeout 600` 误解析为不存在任务 ID 导致死等默认 1800s 的问题；
+  - `ipc.WaitTasks` 改为独立 goroutine 隔离阻塞 `Dial`/`Read`/`Close`，支持断管/EOF 重连复查服务端终态，并新增毫秒级 `timeoutMs` 预留服务端回包余量，兼顾精确超时与保留部分已完成任务快照；
+  - 多 MCP 实例端点冲突时自动回退至 `-<pid>` 端点并通过 `--pipe` 透传到 `waitCommand`（同步更新 `AGENTS.md` / `SKILL.md` 合并等待规则，彻底监听失败时显式标记 `waitUnavailable`）；优化 `waitCommand` 的 Windows PowerShell 与 Unix Shell 参数转义；修复 macOS IPC 测试 socket 路径超 104 字节上限风险。
+- **修复 Codex Worktree 大输出死锁与会话句柄泄漏**：`dispatchManagedExec` 在 `scanner.Err()`（单行超 4 MiB）时主动取消子进程树并关闭 `stdout` 再 `Wait()`；`adapter.go` / `appserver.go` 修复 `defer untrack` 提前值捕获旧键导致的 `rekey` 后句柄泄漏，并校验句柄指针归属避免并发误删。
+- **加固 macOS / Linux 进程看门狗、Shell 探测与更新锁**：Unix `watchMemoryLimit` 区分 `ps` 瞬时采样失败与进程树真正退出，避免高负载一次采样超时后永久失效；`envpath_unix` 登录 Shell 探测启用 `Setpgid` + 进程组取消 + `WaitDelay` 防启动阻塞；更新文件锁仅对锁竞争错误重试并校验 `tmpFile.Chmod` 返回值；`Store` 淘汰历史会话时同步清理 `sessEvents`，`agent_list_sessions(limit)` 严格按上限截断，`attach_hot` 无目标会话/别名时直接报错。
+- **修复看板三项关键状态缺陷**：`callTool` 统一检查 MCP `isError` 并抛错（不再把失败的删除/中止/派发提示为成功）；聊天框默认 `read-only` 且切换会话时同步 `activeSession.sandbox` 防止只读会话续聊静默提权；后端重启导致 `instanceId` 变化时自动重置 `stateVersion`/`cursor` 与事件缓存，消除重启后冻结与高频空转。
+
+### Pi 1.10.0 适配升级
+- **对齐 Pi 1.10.0 RPC 生命周期与防卡死协议**：Pi 通道以 `agent_settled` 作为最终结单信号（OMP 保留 `agent_end` 兼容），完整捕获 `message_end` 的 `stopReason`/`errorMessage`、`auto_retry_start`/`end` 与 `agent_settled.aborted`；解析 `prompt`/`steer`/`follow_up` 的 `data.disposition == "handled"` 防止扩展命令永久等待；对阻塞型 `extension_ui_request`（`select`/`confirm`/`input`/`editor`）自动异步回复 `cancelled: true`；过滤 `toolcall_delta` 杜绝工具参数混入正文；RPC 单行上限提升至 32 MiB（支持 4.5 MiB+ 图片 Base64 帧），并支持 `tool_execution_update` 增量输出、`durationMs`、`mcp__*`/`codemode`/`powershell` 分类与 `stdin` EOF 优雅关闭。
+- **收紧只读沙箱与热附着边界**：`read-only` 禁止通过 `tools` 参数越权或传 `+`/`-`/`*` 增量通配符，Pi 只读模式追加 `--no-extensions --no-mcp`；热扩展 `bridge-ext.ts` 仅在 `ctx.mode === "tui"` 下连接注册（防止托管 RPC 误注册）、启用流式 UTF-8 解码、补齐 `set_model` 并对 Pi 监听 `agent_settled`；非显式 `attach_hot` 的只读任务不再静默劫持到热会话。
+- **增强 Pi 会话与模型解析**：支持 `PI_CODING_AGENT_DIR` / `PI_CODING_AGENT_SESSION_DIR`、`session_info.name` 正式标题、`thinking_level_change`、基于 `parentId` 链的轻量活动分支历史回溯、裸模型 ID 反查 provider 与 `set_thinking_level` 错误校验及配置回写，非思考模型明确返回 `["off"]`。
+
+---
+
 ## v0.3.11 (2026-12-12)
 
 ### 问题修复与兼容完善

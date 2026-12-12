@@ -4,16 +4,35 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
 	"github.com/antigravity/agent-bridge/internal/core"
 )
 
+func testEndpoint(t *testing.T) string {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		return fmt.Sprintf(`\\.\pipe\bridge-test-%d-%d`, os.Getpid(), time.Now().UnixNano())
+	}
+	// Keep Unix socket paths well below Darwin's 104-byte sun_path limit.
+	dir, err := os.MkdirTemp("/tmp", "agb-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return filepath.Join(dir, "i.sock")
+}
+
 func TestIPCWaitAndHotBridge(t *testing.T) {
-	endpoint := filepath.Join(t.TempDir(), "bridge-test.sock")
-	store := core.NewStore(t.TempDir())
+	endpoint := testEndpoint(t)
+	store := core.NewStore("")
 	srv := NewServer(store)
 	if err := srv.Start(endpoint); err != nil {
 		t.Fatalf("Start failed: %v", err)
@@ -30,7 +49,7 @@ func TestIPCWaitAndHotBridge(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	resp, err := WaitTasks(ctx, endpoint, []string{"t1"}, "all", 3*time.Second)
-	if err != nil || len(resp.Tasks) != 1 || resp.Tasks[0].Result != "ipc-ok" {
+	if err != nil || resp.TimedOut || len(resp.Tasks) != 1 || resp.Tasks[0].Result != "ipc-ok" {
 		t.Fatalf("unexpected WaitTasks result: %+v err=%v", resp, err)
 	}
 
@@ -91,5 +110,127 @@ func TestIPCWaitAndHotBridge(t *testing.T) {
 	})
 	if err != nil || out != "hi from hot omp" || deltas != 1 {
 		t.Fatalf("unexpected hot dispatch: out=%q deltas=%d err=%v", out, deltas, err)
+	}
+}
+
+type waitResult struct {
+	resp *WaitResponse
+	err  error
+}
+
+// Accept one wait request, leaving its reply under the test's control.
+func acceptWait(t *testing.T, timeout time.Duration) (net.Conn, <-chan waitResult) {
+	t.Helper()
+	endpoint := testEndpoint(t)
+	ln, err := listenPipe(endpoint)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	guard := time.AfterFunc(3*time.Second, func() { ln.Close() })
+	defer guard.Stop()
+	result := make(chan waitResult, 1)
+	go func() {
+		resp, err := WaitTasks(t.Context(), endpoint, []string{"missing", "t1"}, "any", timeout)
+		result <- waitResult{resp, err}
+	}()
+	conn, err := ln.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	conn.SetReadDeadline(time.Now().Add(time.Second))
+	var req WaitRequest
+	if err := json.NewDecoder(conn).Decode(&req); err != nil {
+		t.Fatal(err)
+	}
+	return conn, result
+}
+
+func TestWaitReconnectAfterCompletion(t *testing.T) {
+	conn, result := acceptWait(t, 3*time.Second)
+	endpoint := conn.LocalAddr().String()
+	conn.Close()
+	// The replacement server has the result before accepting a new wait.
+	dir := t.TempDir()
+	store := core.NewStore(dir)
+	store.PutTask(&core.TaskRecord{ID: "t1", Status: core.TaskCompleted, Result: "saved"})
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reloaded := core.NewStore(dir)
+	defer reloaded.Close()
+	srv := NewServer(reloaded)
+	if err := srv.Start(endpoint); err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	select {
+	case r := <-result:
+		if r.err != nil || r.resp.TimedOut || len(r.resp.Tasks) != 1 || r.resp.Tasks[0].Result != "saved" {
+			t.Fatalf("unexpected response: %+v err=%v", r.resp, r.err)
+		}
+	case <-time.After(4 * time.Second):
+		t.Fatal("client failed to reconnect")
+	}
+}
+
+func TestWaitTimeoutPreservesPartialTasks(t *testing.T) {
+	endpoint := testEndpoint(t)
+	store := core.NewStore("")
+	store.PutTask(&core.TaskRecord{ID: "t-done", Status: core.TaskCompleted, Result: "finished-first"})
+	store.PutTask(&core.TaskRecord{ID: "t-run", Status: core.TaskRunning})
+
+	srv := NewServer(store)
+	if err := srv.Start(endpoint); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	defer srv.Close()
+
+	resp, err := WaitTasks(t.Context(), endpoint, []string{"t-done", "t-run"}, "all", 200*time.Millisecond)
+	if err != nil {
+		t.Fatalf("expected structured timeout response, got err=%v", err)
+	}
+	if !resp.TimedOut {
+		t.Fatalf("expected TimedOut=true, got %+v", resp)
+	}
+	if len(resp.Tasks) != 2 || resp.Tasks[0].Result != "finished-first" || resp.Tasks[1].Status != core.TaskRunning {
+		t.Fatalf("expected partial completed + running task snapshot, got %+v", resp.Tasks)
+	}
+}
+
+func TestWaitSilentServer(t *testing.T) {
+	_, done := acceptWait(t, 250*time.Millisecond)
+	select {
+	case r := <-done:
+		if !errors.Is(r.err, context.DeadlineExceeded) {
+			t.Fatalf("expected local timeout, got %v", r.err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("silent server blocked client past timeout")
+	}
+}
+
+func TestWaitCancelDuringBlockedDial(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	release := make(chan struct{})
+	defer close(release)
+	done := make(chan error, 1)
+	go func() {
+		_, err := waitOnce(ctx, WaitRequest{}, func(context.Context) (net.Conn, error) {
+			cancel()
+			<-release // simulate a system call that ignores cancellation
+			return nil, net.ErrClosed
+		})
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected cancellation, got %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("cancellation waited for dial")
 	}
 }

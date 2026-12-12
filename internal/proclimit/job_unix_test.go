@@ -3,7 +3,9 @@
 package proclimit
 
 import (
+	"errors"
 	"os/exec"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -72,5 +74,44 @@ func TestUnixGuardTracksAndTerminatesProcessTree(t *testing.T) {
 	// Verify the entire process group is gone (no orphaned `sleep 30`).
 	if syscall.Kill(-cmd.Process.Pid, 0) == nil {
 		t.Fatalf("expected process group -%d to be terminated after Close", cmd.Process.Pid)
+	}
+}
+
+func TestWatchMemoryLimitSurvivesTransientSamplerError(t *testing.T) {
+	var calls atomic.Int32
+	g, err := NewGuard(10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.tick = 15 * time.Millisecond
+	g.sampler = func(rootPID int) ([]int, uint64, error) {
+		if calls.Add(1) == 1 {
+			return nil, 0, errors.New("transient ps timeout")
+		}
+		// Exceed the 10 MB cap on the second tick (20 MiB in KiB).
+		return []int{rootPID}, 20 * 1024, nil
+	}
+	defer g.Close()
+
+	// Use an already-exited child PID so Close signalling cannot affect any live process.
+	cmd := exec.Command("true")
+	ConfigureCmd(cmd)
+	if err := cmd.Run(); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Attach(cmd.Process.Pid); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case <-g.watchDone:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatalf("expected watchdog to survive first sampler error and enforce limit (calls=%d)", calls.Load())
+	}
+	g.mu.Lock()
+	closed := g.closed
+	g.mu.Unlock()
+	if !closed || calls.Load() < 2 {
+		t.Fatalf("expected guard closed after retry, closed=%v calls=%d", closed, calls.Load())
 	}
 }

@@ -112,6 +112,25 @@ export default function (pi: any) {
         if (typeof pi.sendUserMessage === "function") {
           pi.sendUserMessage(String(msg.message), { deliverAs });
         }
+      } else if (action === "set_model") {
+        if (msg.model && typeof pi.setModel === "function" && typeof currentCtx?.modelRegistry?.find === "function") {
+          const raw = String(msg.model);
+          const slash = raw.indexOf("/");
+          const found =
+            slash > 0
+              ? currentCtx.modelRegistry.find(raw.slice(0, slash), raw.slice(slash + 1))
+              : undefined;
+          if (found) {
+            void Promise.resolve(pi.setModel(found)).catch(() => {});
+          }
+        }
+        if (msg.reasoning && typeof pi.setThinkingLevel === "function") {
+          try {
+            pi.setThinkingLevel(String(msg.reasoning));
+          } catch {
+            // ignore unsupported level
+          }
+        }
       }
     }
   }
@@ -130,6 +149,7 @@ export default function (pi: any) {
   function connect() {
     if (closed || socket) return;
     const sock = net.createConnection(pipeEndpoint());
+    sock.setEncoding("utf8");
     socket = sock;
     lineBuf = "";
 
@@ -138,7 +158,7 @@ export default function (pi: any) {
     });
 
     sock.on("data", (chunk) => {
-      lineBuf += chunk.toString("utf8");
+      lineBuf += typeof chunk === "string" ? chunk : chunk.toString("utf8");
       let idx = lineBuf.indexOf("\n");
       while (idx >= 0) {
         const raw = lineBuf.slice(0, idx).trim();
@@ -165,6 +185,8 @@ export default function (pi: any) {
   }
 
   pi.on("session_start", async (_event: any, ctx: any) => {
+    // Only attach interactive TUI sessions; never let managed RPC/print/json runs register as hot TUI sessions.
+    if (ctx?.mode && ctx.mode !== "tui") return;
     currentCtx = ctx;
     closed = false;
     if (socket && !socket.destroyed) {
@@ -177,9 +199,16 @@ export default function (pi: any) {
   pi.on("message_update", async (event: any) => {
     if (!activeTaskId) return;
     const ev = event?.assistantMessageEvent || event;
+    const evType = String(ev?.type || "");
     const delta = typeof ev?.delta === "string" ? ev.delta : "";
     if (!delta) return;
-    const kind = String(ev?.type || "").includes("thinking") ? "thinking" : "delta";
+    let kind: "delta" | "thinking" | "" = "";
+    if (!evType || evType === "text_delta") {
+      kind = "delta";
+    } else if (evType === "thinking_delta" || evType.includes("thinking")) {
+      kind = "thinking";
+    }
+    if (!kind) return;
     if (kind === "delta") lastAssistantText += delta;
     const meta = sessionMeta();
     sendFrame({
@@ -222,20 +251,19 @@ export default function (pi: any) {
     });
   });
 
-  pi.on("agent_end", async (event: any) => {
-    if (!activeTaskId) return;
-    let finalText = lastAssistantText;
-    if (Array.isArray(event?.messages)) {
-      for (let i = event.messages.length - 1; i >= 0; i--) {
-        if (event.messages[i]?.role === "assistant") {
-          const t = extractText(event.messages[i].content);
-          if (t) {
-            finalText = t;
-            break;
-          }
-        }
+  function extractFinalAssistant(messages: any): string {
+    if (!Array.isArray(messages)) return "";
+    for (let i = messages.length - 1; i >= 0; i--) {
+      if (messages[i]?.role === "assistant") {
+        const t = extractText(messages[i].content);
+        if (t) return t;
       }
     }
+    return "";
+  }
+
+  function finishHotTask(finalText: string, errMsg = "") {
+    if (!activeTaskId) return;
     const meta = sessionMeta();
     sendFrame({
       type: "hot_done",
@@ -243,9 +271,24 @@ export default function (pi: any) {
       sessionId: meta.sessionId,
       taskId: activeTaskId,
       text: finalText,
+      ...(errMsg ? { error: errMsg } : {}),
     });
     activeTaskId = "";
     lastAssistantText = "";
+  }
+
+  pi.on("agent_end", async (event: any) => {
+    if (!activeTaskId) return;
+    const extracted = extractFinalAssistant(event?.messages);
+    if (extracted) lastAssistantText = extracted;
+    if (AGENT_KIND !== "pi") {
+      finishHotTask(lastAssistantText);
+    }
+  });
+
+  pi.on("agent_settled", async (event: any) => {
+    if (!activeTaskId) return;
+    finishHotTask(lastAssistantText, event?.aborted ? "aborted" : "");
   });
 
   pi.on("session_shutdown", async () => {

@@ -29,6 +29,7 @@ export interface SessionInfo {
   cwd?: string;
   model?: string;
   thinking?: string;
+  sandbox?: string;
   sessionFile?: string;
   source?: string;
   originator?: string;
@@ -153,8 +154,10 @@ export interface HistoryMessage {
 }
 
 export interface SnapshotPayload {
+  instanceId?: string;
   focusSessionKey?: string;
   seq?: number;
+  cursor?: number;
   stateVersion?: number;
   sessions?: SessionInfo[];
   tasks?: TaskRecord[];

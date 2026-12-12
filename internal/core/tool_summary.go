@@ -12,6 +12,7 @@ import (
 var toolSummaryKeys = []string{
 	"command",
 	"cmd",
+	"code",
 	"path",
 	"file_path",
 	"filePath",

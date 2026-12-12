@@ -7,6 +7,7 @@ type WaitRequest struct {
 	TaskIDs    []string `json:"taskIds"`
 	Mode       string   `json:"mode"`
 	TimeoutSec int      `json:"timeoutSec,omitempty"`
+	TimeoutMs  int64    `json:"timeoutMs,omitempty"`
 }
 
 type WaitResponse struct {

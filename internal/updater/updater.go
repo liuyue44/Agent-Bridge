@@ -587,7 +587,10 @@ func extractSingleFile(f *zip.File, rel, target string) error {
 	if isPluginBinaryPath(rel) {
 		perm |= 0o755
 	}
-	_ = tmpFile.Chmod(perm)
+	if err := tmpFile.Chmod(perm); err != nil {
+		_ = tmpFile.Close()
+		return err
+	}
 	if err := tmpFile.Close(); err != nil {
 		return err
 	}

@@ -462,3 +462,26 @@ func TestReadRolloutHistoryToolClassificationAndOutput(t *testing.T) {
 		t.Fatalf("unexpected apply_patch history tool: %+v", msgs[1])
 	}
 }
+
+func TestTrackOwnershipAndRekeyCleanup(t *testing.T) {
+	ad := New()
+	_, c1 := context.WithCancel(context.Background())
+	_, c2 := context.WithCancel(context.Background())
+	defer c1()
+	defer c2()
+
+	h1 := ad.track("tsk_1", c1)
+	ad.untrack("tsk_1", h1)
+	ad.trackHandle("real-uuid", h1)
+	h2 := ad.track("real-uuid", c2)
+
+	// Stale turn finishing must not evict the newer turn's handle.
+	ad.untrack("real-uuid", h1)
+	if ad.active["real-uuid"] != h2 {
+		t.Fatalf("expected newer turn handle to remain tracked")
+	}
+	ad.untrack("real-uuid", h2)
+	if len(ad.active) != 0 {
+		t.Fatalf("expected empty active map after cleanup, got %d entries", len(ad.active))
+	}
+}

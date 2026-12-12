@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"errors"
 	"os/exec"
 	"strconv"
 	"strings"
@@ -24,14 +25,17 @@ const (
 // dedicated process group), reporting aggregate RSS memory / active process
 // counts and guaranteeing clean tree termination on abort or close.
 type Guard struct {
-	mu       sync.Mutex
-	pid      int
-	limitMB  int
-	peakMB   float64
-	lastStat Stats
-	lastAt   time.Time
-	closed   bool
-	stopCh   chan struct{}
+	mu        sync.Mutex
+	pid       int
+	limitMB   int
+	peakMB    float64
+	lastStat  Stats
+	lastAt    time.Time
+	closed    bool
+	stopCh    chan struct{}
+	watchDone chan struct{}
+	sampler   func(int) ([]int, uint64, error)
+	tick      time.Duration
 }
 
 type Stats struct {
@@ -72,6 +76,13 @@ func NewGuard(limitMB int) (*Guard, error) {
 	return &Guard{limitMB: limitMB}, nil
 }
 
+func (g *Guard) sampleTree(rootPID int) ([]int, uint64, error) {
+	if g != nil && g.sampler != nil {
+		return g.sampler(rootPID)
+	}
+	return sampleProcessTree(rootPID)
+}
+
 func (g *Guard) Attach(pid int) error {
 	if g == nil || pid <= 1 {
 		return nil
@@ -83,29 +94,47 @@ func (g *Guard) Attach(pid int) error {
 	}
 	g.pid = pid
 	var stopCh chan struct{}
+	var watchDone chan struct{}
 	if g.limitMB > 0 && g.stopCh == nil {
 		stopCh = make(chan struct{})
+		watchDone = make(chan struct{})
 		g.stopCh = stopCh
+		g.watchDone = watchDone
 	}
 	g.mu.Unlock()
 
 	if stopCh != nil {
-		go g.watchMemoryLimit(stopCh)
+		go g.watchMemoryLimit(stopCh, watchDone)
 	}
 	return nil
 }
 
-func (g *Guard) watchMemoryLimit(stopCh <-chan struct{}) {
-	ticker := time.NewTicker(watchdogTick)
+func (g *Guard) watchMemoryLimit(stopCh <-chan struct{}, watchDone chan struct{}) {
+	defer close(watchDone)
+	interval := g.tick
+	if interval <= 0 {
+		interval = watchdogTick
+	}
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-stopCh:
 			return
 		case <-ticker.C:
-			st := g.Stats()
+			st, err := g.sampleStats(false)
+			if err != nil {
+				// Transient ps failure/timeout must not disable the hard memory limit.
+				continue
+			}
 			if st.ActiveProcs == 0 {
-				return
+				g.mu.Lock()
+				pid, closed := g.pid, g.closed
+				g.mu.Unlock()
+				if closed || pid <= 1 || syscall.Kill(-pid, 0) != nil {
+					return
+				}
+				continue
 			}
 			if g.limitMB > 0 && st.MemoryMB > float64(g.limitMB) {
 				_ = g.Close()
@@ -116,27 +145,35 @@ func (g *Guard) watchMemoryLimit(stopCh <-chan struct{}) {
 }
 
 func (g *Guard) Stats() Stats {
+	st, _ := g.sampleStats(true)
+	return st
+}
+
+func (g *Guard) sampleStats(useCache bool) (Stats, error) {
 	if g == nil {
-		return Stats{}
+		return Stats{}, nil
 	}
 	g.mu.Lock()
 	pid := g.pid
 	limitMB := g.limitMB
 	closed := g.closed
 	peakMB := g.peakMB
-	if !closed && !g.lastAt.IsZero() && time.Since(g.lastAt) < statsCacheTTL {
+	if useCache && !closed && !g.lastAt.IsZero() && time.Since(g.lastAt) < statsCacheTTL {
 		st := g.lastStat
 		g.mu.Unlock()
-		return st
+		return st, nil
 	}
 	g.mu.Unlock()
 
 	st := Stats{LimitMB: limitMB, PeakMemoryMB: peakMB}
 	if closed || pid <= 1 {
-		return st
+		return st, nil
 	}
 
-	pids, rssKiB := sampleProcessTree(pid)
+	pids, rssKiB, err := g.sampleTree(pid)
+	if err != nil {
+		return st, err
+	}
 	st.ActiveProcs = len(pids)
 	st.MemoryMB = round1(float64(rssKiB) / 1024.0)
 
@@ -148,7 +185,7 @@ func (g *Guard) Stats() Stats {
 	g.lastStat = st
 	g.lastAt = time.Now()
 	g.mu.Unlock()
-	return st
+	return st, nil
 }
 
 func (g *Guard) Close() error {
@@ -173,7 +210,7 @@ func (g *Guard) Close() error {
 		return nil
 	}
 
-	descendants, _ := sampleProcessTree(pid)
+	descendants, _, _ := g.sampleTree(pid)
 	signalTree(pid, descendants, syscall.SIGTERM)
 
 	deadline := time.Now().Add(gracefulKillTTL)
@@ -185,7 +222,7 @@ func (g *Guard) Close() error {
 	}
 
 	// Re-snapshot once before SIGKILL to catch grandchildren spawned during shutdown.
-	remaining, _ := sampleProcessTree(pid)
+	remaining, _, _ := g.sampleTree(pid)
 	signalTree(pid, mergePIDs(descendants, remaining), syscall.SIGKILL)
 	return nil
 }
@@ -244,26 +281,32 @@ type procEntry struct {
 // sampleProcessTree collects every active process in rootPID's process group
 // as well as all descendants reached via PPID edges (covering children that
 // called setsid/setpgid) and returns their PIDs and total RSS in KiB.
-func sampleProcessTree(rootPID int) ([]int, uint64) {
+func sampleProcessTree(rootPID int) ([]int, uint64, error) {
 	if rootPID <= 1 {
-		return nil, 0
+		return nil, 0, nil
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
 
 	// Use POSIX-portable `-A -o pid,ppid,pgid,rss` (works identically on Linux
 	// procps-ng without warnings and on macOS BSD ps).
-	var (
-		out []byte
-		err error
-	)
+	var lastErr error
 	for _, psBin := range []string{"/bin/ps", "/usr/bin/ps", "ps"} {
-		out, err = exec.CommandContext(ctx, psBin, "-A", "-o", "pid,ppid,pgid,rss").Output()
+		out, err := runPSCommand(psBin)
 		if err == nil {
-			return collectTreeFromPS(out, rootPID)
+			pids, rss := collectTreeFromPS(out, rootPID)
+			return pids, rss, nil
 		}
+		lastErr = err
 	}
-	return nil, 0
+	if lastErr == nil {
+		lastErr = errors.New("ps unavailable")
+	}
+	return nil, 0, lastErr
+}
+
+func runPSCommand(psBin string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	return exec.CommandContext(ctx, psBin, "-A", "-o", "pid,ppid,pgid,rss").Output()
 }
 
 func collectTreeFromPS(psOutput []byte, rootPID int) ([]int, uint64) {

@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -78,6 +79,32 @@ func TestStoreStateVersionIncremental(t *testing.T) {
 	ver2, sess2, _ := s.StateSince(ver1, 10)
 	if ver2 <= ver1 || len(sess2) != 1 {
 		t.Fatalf("expected stateVersion bump and 1 session, got ver2=%d len=%d", ver2, len(sess2))
+	}
+}
+
+type onWaitContext struct {
+	context.Context
+	once sync.Once
+	hook func()
+}
+
+func (c *onWaitContext) Done() <-chan struct{} {
+	c.once.Do(c.hook)
+	return c.Context.Done()
+}
+
+func TestWaitTasksCompletionBeforeSelect(t *testing.T) {
+	s := NewStore("")
+	s.PutTask(&TaskRecord{ID: "t", Status: TaskRunning})
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	// Done is evaluated between unlocking the snapshot and blocking in select.
+	wait := &onWaitContext{Context: ctx, hook: func() {
+		s.PutTask(&TaskRecord{ID: "t", Status: TaskCompleted})
+	}}
+	got := s.WaitTasks(wait, []string{"t"}, "all")
+	if ctx.Err() != nil || len(got) != 1 || got[0].Status != TaskCompleted {
+		t.Fatalf("missed completion: tasks=%v err=%v", got, ctx.Err())
 	}
 }
 
@@ -656,5 +683,21 @@ func TestShortWindowSameJobSessionReuse(t *testing.T) {
 		Prompt:  "Disabled reuse check",
 	}, time.Now().UTC()); ok {
 		t.Fatal("ReuseWindowSec=-1 must disable all implicit reuse including alias matching")
+	}
+}
+
+func TestDispatchAttachHotRequiresTarget(t *testing.T) {
+	store := NewStore("")
+	reg := NewRegistry()
+	reg.Register(&fakeDeleterAdapter{kind: AgentCodex})
+	hub := NewHub(reg, store)
+	defer hub.Close()
+
+	if _, err := hub.DispatchAsync(DispatchRequest{
+		Agent:     AgentCodex,
+		AttachHot: true,
+		Prompt:    "hello",
+	}); err == nil {
+		t.Fatal("expected attach_hot without session_id or matching alias to fail")
 	}
 }

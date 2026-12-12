@@ -521,9 +521,11 @@ func (s *Store) upsertSession(info SessionInfo, discovered bool) SessionInfo {
 	if existing == nil || !sessionsEqual(*existing, info) {
 		s.sessions[info.Key] = &info
 		if !keepSession(info) {
-			pruneHistory(s.sessions, func(s *SessionInfo) (time.Time, bool) {
+			if evictedKey, evicted := pruneHistory(s.sessions, func(s *SessionInfo) (time.Time, bool) {
 				return s.UpdatedAt, !keepSession(*s)
-			})
+			}); evicted {
+				delete(s.sessEvents, evictedKey)
+			}
 		}
 		s.stateChangedLocked()
 	}
@@ -896,9 +898,10 @@ func keepSession(s SessionInfo) bool {
 }
 
 // Each insertion or status change can add at most one history record.
-func pruneHistory[K comparable, V any](records map[K]V, history func(V) (time.Time, bool)) {
+func pruneHistory[K comparable, V any](records map[K]V, history func(V) (time.Time, bool)) (K, bool) {
+	var zero K
 	if len(records) <= historyLimit {
-		return
+		return zero, false
 	}
 	var oldestKey K
 	var oldest time.Time
@@ -913,7 +916,9 @@ func pruneHistory[K comparable, V any](records map[K]V, history func(V) (time.Ti
 	}
 	if count > historyLimit {
 		delete(records, oldestKey)
+		return oldestKey, true
 	}
+	return zero, false
 }
 
 func (s *Store) load() {

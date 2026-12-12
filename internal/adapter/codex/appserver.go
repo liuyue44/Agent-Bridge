@@ -22,7 +22,7 @@ import (
 	"github.com/antigravity/agent-bridge/internal/proclimit"
 )
 
-const bridgeClientVersion = "0.3.11"
+const bridgeClientVersion = "0.3.12"
 
 type syncBuffer struct {
 	mu  sync.Mutex
@@ -73,8 +73,8 @@ func (a *Adapter) dispatchManagedAppServer(ctx context.Context, bin string, req 
 	if trackKey == "" {
 		trackKey = req.TaskID
 	}
-	a.track(trackKey, cancel)
-	defer a.untrack(trackKey, cancel)
+	turnHandle := a.track(trackKey, cancel)
+	defer func() { a.untrack(trackKey, turnHandle) }()
 
 	cmd := exec.CommandContext(runCtx, bin, "app-server")
 	cmd.WaitDelay = 2 * time.Second
@@ -104,7 +104,7 @@ func (a *Adapter) dispatchManagedAppServer(ctx context.Context, bin string, req 
 		_ = guard.Attach(cmd.Process.Pid)
 		a.trackGuard(trackKey, guard)
 		defer func() {
-			a.untrackGuard(trackKey)
+			a.untrackGuard(trackKey, guard)
 			_ = guard.Close()
 		}()
 	}
@@ -125,10 +125,10 @@ func (a *Adapter) dispatchManagedAppServer(ctx context.Context, bin string, req 
 		if newID == "" || newID == trackKey {
 			return
 		}
-		a.untrack(trackKey, cancel)
-		a.untrackGuard(trackKey)
+		a.untrack(trackKey, turnHandle)
+		a.untrackGuard(trackKey, guard)
 		trackKey = newID
-		a.track(trackKey, cancel)
+		a.trackHandle(trackKey, turnHandle)
 		if guard != nil {
 			a.trackGuard(trackKey, guard)
 		}

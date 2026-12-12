@@ -695,7 +695,7 @@ export function AppView() {
 
   const [draft, setDraft] = useState("");
   const [deliverMode, setDeliverMode] = useState<"" | "steer" | "followUp">("");
-  const [sandbox, setSandbox] = useState<"read-only" | "workspace-write">("workspace-write");
+  const [sandbox, setSandbox] = useState<"read-only" | "workspace-write">("read-only");
   const [selectedModel, setSelectedModel] = useState("");
   const [selectedEffort, setSelectedEffort] = useState("");
   const [modelSearch, setModelSearch] = useState("");
@@ -714,6 +714,7 @@ export function AppView() {
   const [newMemLimit, setNewMemLimit] = useState<number>(0);
   const [newPrompt, setNewPrompt] = useState("");
 
+  const instanceIdRef = useRef<string>("");
   const cursorRef = useRef<number>(0);
   const stateVerRef = useRef<number>(0);
   const receivedSnapshotRef = useRef(false);
@@ -750,8 +751,17 @@ export function AppView() {
   const callTool = useCallback(async (name: string, args: Record<string, unknown> = {}) => {
     const app = appRef.current;
     if (!app) return null;
-    const res = await app.callServerTool({ name, arguments: args });
-    return (res as any)?.structuredContent ?? null;
+    const res = (await app.callServerTool({ name, arguments: args })) as any;
+    if (res?.isError) {
+      const msg = Array.isArray(res.content)
+        ? res.content
+            .map((c: any) => (typeof c?.text === "string" ? c.text : ""))
+            .filter(Boolean)
+            .join("\n")
+        : "";
+      throw new Error(msg || `${name} failed`);
+    }
+    return res?.structuredContent ?? null;
   }, []);
 
   const copyText = useCallback(
@@ -804,6 +814,18 @@ export function AppView() {
 
   const applySnapshot = useCallback((snap: SnapshotPayload | null | undefined) => {
     if (!snap) return;
+    const nextInstance = typeof snap.instanceId === "string" ? snap.instanceId : "";
+    const restarted = Boolean(nextInstance && instanceIdRef.current && nextInstance !== instanceIdRef.current);
+    if (nextInstance) {
+      instanceIdRef.current = nextInstance;
+    }
+    if (restarted) {
+      stateVerRef.current = 0;
+      cursorRef.current =
+        typeof snap.cursor === "number" ? snap.cursor : typeof snap.seq === "number" ? snap.seq : 0;
+      taskKeyByTaskIdRef.current = {};
+      setEventsBySession({});
+    }
     const version = snap.stateVersion;
     const nextTasks =
       (typeof version !== "number" || version >= stateVerRef.current) && Array.isArray(snap.tasks)
@@ -942,7 +964,7 @@ export function AppView() {
   }, []);
 
   useEffect(() => {
-    const app = new App({ name: "Antigravity Agent Bridge", version: "0.3.11" }, {});
+    const app = new App({ name: "Antigravity Agent Bridge", version: "0.3.12" }, {});
     appRef.current = app;
     receivedSnapshotRef.current = false;
     let alive = true;
@@ -966,10 +988,10 @@ export function AppView() {
       setConnected(false);
     };
     const acceptSnapshot = (snap: SnapshotPayload | undefined) => {
+      applySnapshot(snap);
       if (!polling && typeof snap?.seq === "number") {
         cursorRef.current = Math.max(cursorRef.current, snap.seq);
       }
-      applySnapshot(snap);
     };
     app.onclose = disconnect;
     app.onteardown = () => {
@@ -997,10 +1019,16 @@ export function AppView() {
             timeout_ms: 12000,
           });
           if (!alive || !data) continue;
+          const nextInstance = typeof data.instanceId === "string" ? data.instanceId : "";
+          if (nextInstance && instanceIdRef.current && nextInstance !== instanceIdRef.current) {
+            pending = [];
+            clearTimeout(timer);
+            timer = undefined;
+          }
+          applySnapshot(data);
           if (typeof data.cursor === "number" && data.cursor > cursorRef.current) {
             cursorRef.current = data.cursor;
           }
-          applySnapshot(data);
           if (!Array.isArray(data.events) || data.events.length === 0) continue;
           const events: BridgeEvent[] = data.events;
           let split = events.length;
@@ -1111,7 +1139,8 @@ export function AppView() {
     if (!activeSession) return;
     setSelectedModel(activeSession.model || "");
     setSelectedEffort(activeSession.thinking || "");
-  }, [activeSession?.key, activeSession?.model, activeSession?.thinking]);
+    setSandbox(activeSession.sandbox === "workspace-write" ? "workspace-write" : "read-only");
+  }, [activeSession?.key, activeSession?.model, activeSession?.thinking, activeSession?.sandbox]);
 
   const handleOpenLink = useCallback(
     (url: string) => {
@@ -2268,7 +2297,7 @@ export function AppView() {
                               : "completed"
                         }`}
                       />
-                      <strong>v{updateInfo?.currentVersion || "0.3.11"}</strong>
+                      <strong>v{updateInfo?.currentVersion || "0.3.12"}</strong>
                       {updateInfo?.restartRequired && updateInfo.appliedVersion ? (
                         <span className="mono-metric" style={{ color: "var(--ok, #34d399)" }}>
                           已安装 v{updateInfo.appliedVersion}（请开关插件重载）

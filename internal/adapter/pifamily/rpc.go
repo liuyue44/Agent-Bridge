@@ -2,6 +2,7 @@ package pifamily
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -43,17 +44,19 @@ func (c rpcLaunchConfig) compatibleWith(next rpcLaunchConfig) bool {
 }
 
 type rpcSession struct {
-	cmd    *exec.Cmd
-	stdin  io.WriteCloser
-	stdout io.ReadCloser
-	stderr *tailBuffer
-	guard  *proclimit.Guard
-	cfg    rpcLaunchConfig
+	cmd         *exec.Cmd
+	stdin       io.WriteCloser
+	stdout      io.ReadCloser
+	stderr      *tailBuffer
+	guard       *proclimit.Guard
+	usesSettled bool
 
-	writeGate chan struct{}
-	reqSeq    atomic.Int64
+	writeGate      chan struct{}
+	reqSeq         atomic.Int64
+	closeStdinOnce sync.Once
 
 	mu        sync.Mutex
+	cfg       rpcLaunchConfig
 	sessionID string
 	sessFile  string
 	lastUsed  time.Time
@@ -107,9 +110,11 @@ type rpcResponse struct {
 }
 
 type activeTurn struct {
-	emit   core.EmitFunc
-	doneCh chan turnOutcome
-	buf    strings.Builder
+	emit        core.EmitFunc
+	doneCh      chan turnOutcome
+	buf         strings.Builder
+	lastError   string
+	toolPartial map[string]string
 }
 
 type turnOutcome struct {
@@ -117,7 +122,7 @@ type turnOutcome struct {
 	err  error
 }
 
-func startRPCSession(ctx context.Context, bin string, args []string, cwd, knownSessionID string, memLimitMB int) (*rpcSession, error) {
+func startRPCSession(ctx context.Context, bin string, args []string, cwd, knownSessionID string, memLimitMB int, usesSettled bool) (*rpcSession, error) {
 	cmd := exec.Command(bin, args...)
 	proclimit.ConfigureCmd(cmd)
 	if env := envpath.EnvWithPrependDir(bin); env != nil {
@@ -149,37 +154,52 @@ func startRPCSession(ctx context.Context, bin string, args []string, cwd, knownS
 	}
 
 	s := &rpcSession{
-		cmd:       cmd,
-		stdin:     stdin,
-		stdout:    stdout,
-		stderr:    stderrBuf,
-		guard:     guard,
-		writeGate: make(chan struct{}, 1),
-		sessionID: knownSessionID,
-		lastUsed:  time.Now(),
-		respWait:  make(map[string]chan rpcResponse),
-		doneCh:    make(chan struct{}),
+		cmd:         cmd,
+		stdin:       stdin,
+		stdout:      stdout,
+		stderr:      stderrBuf,
+		guard:       guard,
+		usesSettled: usesSettled,
+		writeGate:   make(chan struct{}, 1),
+		sessionID:   knownSessionID,
+		lastUsed:    time.Now(),
+		respWait:    make(map[string]chan rpcResponse),
+		doneCh:      make(chan struct{}),
 	}
 	go s.readLoop()
 
-	// Query initial state to learn the canonical sessionId/sessionFile immediately.
-	stateCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	// Query initial state to verify RPC readiness and learn canonical sessionId/sessionFile.
+	stateCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	if resp, err := s.call(stateCtx, map[string]any{"type": "get_state"}); err == nil && resp.Success {
-		var st struct {
-			SessionID   string `json:"sessionId"`
-			SessionFile string `json:"sessionFile"`
+	resp, stateErr := s.call(stateCtx, map[string]any{"type": "get_state"})
+	if stateErr != nil {
+		_ = s.Close()
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
 		}
-		if json.Unmarshal(resp.Data, &st) == nil {
-			s.mu.Lock()
-			if st.SessionID != "" {
-				s.sessionID = st.SessionID
-			}
-			if st.SessionFile != "" {
-				s.sessFile = st.SessionFile
-			}
-			s.mu.Unlock()
+		return nil, fmt.Errorf("rpc startup handshake failed: %w", stateErr)
+	}
+	if !resp.Success {
+		_ = s.Close()
+		msg := strings.TrimSpace(resp.Error)
+		if msg == "" {
+			msg = "get_state returned success=false"
 		}
+		return nil, fmt.Errorf("rpc startup handshake failed: %s", msg)
+	}
+	var st struct {
+		SessionID   string `json:"sessionId"`
+		SessionFile string `json:"sessionFile"`
+	}
+	if json.Unmarshal(resp.Data, &st) == nil {
+		s.mu.Lock()
+		if st.SessionID != "" {
+			s.sessionID = st.SessionID
+		}
+		if st.SessionFile != "" {
+			s.sessFile = st.SessionFile
+		}
+		s.mu.Unlock()
 	}
 	if err := ctx.Err(); err != nil {
 		_ = s.Close()
@@ -197,16 +217,49 @@ func startRPCSession(ctx context.Context, bin string, args []string, cwd, knownS
 
 func (s *rpcSession) readLoop() {
 	defer close(s.doneCh)
-	scanner := bufio.NewScanner(s.stdout)
-	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
-	for scanner.Scan() {
-		line := scanner.Bytes()
-		if len(line) == 0 {
+	const maxRPCLineBytes = 32 << 20
+	reader := bufio.NewReaderSize(s.stdout, 64<<10)
+	var buf []byte
+	var skip bool
+	var readErr error
+	for {
+		part, err := reader.ReadSlice('\n')
+		if !skip {
+			if len(buf)+len(part) > maxRPCLineBytes {
+				buf, skip = nil, true
+			} else if len(buf) > 0 || err == bufio.ErrBufferFull {
+				buf = append(buf, part...)
+			}
+		}
+		if err == bufio.ErrBufferFull {
 			continue
 		}
-		s.handleLine(line)
+		line := part
+		if len(buf) > 0 {
+			line = buf
+			buf = nil
+		}
+		if skip {
+			skip = false
+			if err != nil {
+				if err != io.EOF {
+					readErr = err
+				}
+				break
+			}
+			continue
+		}
+		line = bytes.TrimRight(line, "\r\n")
+		if len(line) > 0 {
+			s.handleLine(line)
+		}
+		if err != nil {
+			if err != io.EOF {
+				readErr = err
+			}
+			break
+		}
 	}
-	// A failed scan can leave the child blocked while writing the rest of the line.
 	s.stop()
 	_ = s.cmd.Wait()
 	s.mu.Lock()
@@ -216,7 +269,7 @@ func (s *rpcSession) readLoop() {
 		delete(s.respWait, id)
 	}
 	if s.turn != nil {
-		err := s.attachStderr("rpc process exited", scanner.Err())
+		err := s.attachStderr("rpc process exited", readErr)
 		s.turn.doneCh <- turnOutcome{text: s.turn.buf.String(), err: err}
 		s.turn = nil
 	}
@@ -238,8 +291,9 @@ func (s *rpcSession) attachStderr(defaultMsg string, cause error) error {
 
 func (s *rpcSession) handleLine(line []byte) {
 	var env struct {
-		Type string `json:"type"`
-		ID   string `json:"id"`
+		Type   string `json:"type"`
+		ID     string `json:"id"`
+		Method string `json:"method"`
 	}
 	if json.Unmarshal(line, &env) != nil {
 		return
@@ -260,13 +314,33 @@ func (s *rpcSession) handleLine(line []byte) {
 		return
 	}
 
+	// Non-interactive bridge must cancel dialog extension UI requests immediately
+	// so extensions (e.g. select/confirm/input/editor) never stall the RPC turn.
+	if env.Type == "extension_ui_request" {
+		if env.ID != "" {
+			switch env.Method {
+			case "select", "confirm", "input", "editor":
+				go func(id string) {
+					ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+					defer cancel()
+					_ = s.writeJSON(ctx, map[string]any{
+						"type":      "extension_ui_response",
+						"id":        id,
+						"cancelled": true,
+					})
+				}(env.ID)
+			}
+		}
+		return
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	turn := s.turn
 	if turn == nil || s.closed {
 		return
 	}
-	ev, finalText, finished, err := parseRPCEvent(line, s.sessionID)
+	ev, finalText, finished, err := parseRPCEventForTurn(line, s.sessionID, s.usesSettled, turn)
 	if ev != nil {
 		if ev.Kind == core.EventDelta {
 			turn.buf.WriteString(ev.Text)
@@ -289,6 +363,10 @@ func (s *rpcSession) handleLine(line []byte) {
 }
 
 func parseRPCEvent(line []byte, sessionID string) (*core.Event, string, bool, error) {
+	return parseRPCEventForTurn(line, sessionID, false, nil)
+}
+
+func parseRPCEventForTurn(line []byte, sessionID string, usesSettled bool, turn *activeTurn) (*core.Event, string, bool, error) {
 	var raw struct {
 		Type                  string          `json:"type"`
 		ToolName              string          `json:"toolName"`
@@ -297,10 +375,18 @@ func parseRPCEvent(line []byte, sessionID string) (*core.Event, string, bool, er
 		Args                  json.RawMessage `json:"args"`
 		Arguments             json.RawMessage `json:"arguments"`
 		Input                 json.RawMessage `json:"input"`
+		PartialResult         json.RawMessage `json:"partialResult"`
 		Result                json.RawMessage `json:"result"`
 		Output                json.RawMessage `json:"output"`
+		DurationMs            int64           `json:"durationMs"`
 		IsError               bool            `json:"isError"`
 		Error                 string          `json:"error"`
+		ErrorMessage          string          `json:"errorMessage"`
+		FinalError            string          `json:"finalError"`
+		Success               *bool           `json:"success"`
+		Attempt               int             `json:"attempt"`
+		MaxAttempts           int             `json:"maxAttempts"`
+		Aborted               bool            `json:"aborted"`
 		Delta                 string          `json:"delta"`
 		AssistantMessageEvent json.RawMessage `json:"assistantMessageEvent"`
 		Message               json.RawMessage `json:"message"`
@@ -329,9 +415,15 @@ func parseRPCEvent(line []byte, sessionID string) (*core.Event, string, bool, er
 		if delta == "" {
 			return nil, "", false, nil
 		}
-		kind := core.EventDelta
-		if strings.Contains(evType, "thinking") {
+		var kind core.EventKind
+		switch {
+		case evType == "" || evType == "text_delta":
+			kind = core.EventDelta
+		case evType == "thinking_delta" || strings.Contains(evType, "thinking"):
 			kind = core.EventThinking
+		default:
+			// Ignore toolcall_delta and non-text block events so serialized tool args never pollute chat text.
+			return nil, "", false, nil
 		}
 		return &core.Event{Kind: kind, SessionID: sessionID, Role: "assistant", Text: delta}, "", false, nil
 
@@ -363,7 +455,40 @@ func parseRPCEvent(line []byte, sessionID string) (*core.Event, string, bool, er
 		}
 		return &core.Event{Kind: core.EventToolStart, SessionID: sessionID, ToolName: name, ToolAction: action, ToolCallID: raw.ToolCallID, Text: detail, Command: command}, "", false, nil
 
+	case "tool_execution_update":
+		out := extractPiToolOutput(raw.PartialResult)
+		if out == "" {
+			return nil, "", false, nil
+		}
+		delta := out
+		if turn != nil && raw.ToolCallID != "" {
+			if turn.toolPartial == nil {
+				turn.toolPartial = make(map[string]string)
+			}
+			prev := turn.toolPartial[raw.ToolCallID]
+			if out == prev {
+				return nil, "", false, nil
+			}
+			if prev != "" && strings.HasPrefix(out, prev) {
+				delta = out[len(prev):]
+			} else if prev != "" {
+				delta = "\n" + out
+			}
+			turn.toolPartial[raw.ToolCallID] = out
+		}
+		if delta == "" {
+			return nil, "", false, nil
+		}
+		name := raw.ToolName
+		if name == "" {
+			name = raw.Name
+		}
+		return &core.Event{Kind: core.EventToolOutput, SessionID: sessionID, ToolName: name, ToolCallID: raw.ToolCallID, Text: delta}, "", false, nil
+
 	case "tool_execution_end":
+		if turn != nil && raw.ToolCallID != "" {
+			delete(turn.toolPartial, raw.ToolCallID)
+		}
 		name := raw.ToolName
 		if name == "" {
 			name = raw.Name
@@ -372,49 +497,134 @@ func parseRPCEvent(line []byte, sessionID string) (*core.Event, string, bool, er
 		if out == "" {
 			out = extractPiToolOutput(raw.Output)
 		}
-		return &core.Event{Kind: core.EventToolEnd, SessionID: sessionID, ToolName: name, ToolCallID: raw.ToolCallID, Output: out, IsError: raw.IsError}, "", false, nil
+		return &core.Event{Kind: core.EventToolEnd, SessionID: sessionID, ToolName: name, ToolCallID: raw.ToolCallID, Output: out, DurationMs: raw.DurationMs, IsError: raw.IsError}, "", false, nil
 
 	case "message_end":
-		if text := extractMessageText(raw.Message); text != "" {
+		text, stopReason, errMsg := inspectAssistantMessage(raw.Message)
+		if turn != nil {
+			switch stopReason {
+			case "error":
+				if errMsg != "" {
+					turn.lastError = errMsg
+				} else {
+					turn.lastError = "provider error"
+				}
+			case "aborted":
+				if turn.lastError == "" {
+					if errMsg != "" {
+						turn.lastError = errMsg
+					} else {
+						turn.lastError = "aborted"
+					}
+				}
+			default:
+				if text != "" {
+					turn.lastError = ""
+				}
+			}
+		}
+		if text != "" {
 			return &core.Event{Kind: core.EventMessage, SessionID: sessionID, Role: "assistant", Text: text}, "", false, nil
 		}
 
-	case "agent_end", "agent_settled":
+	case "auto_retry_start":
+		msg := "自动重试中…"
+		if raw.Attempt > 0 && raw.MaxAttempts > 0 {
+			msg = fmt.Sprintf("自动重试中 (%d/%d)", raw.Attempt, raw.MaxAttempts)
+		}
+		if detail := core.CompactOneLine(raw.ErrorMessage, 120); detail != "" {
+			msg += ": " + detail
+		}
+		return &core.Event{Kind: core.EventStatus, SessionID: sessionID, Text: msg}, "", false, nil
+
+	case "auto_retry_end":
+		if turn != nil {
+			if raw.Success != nil && *raw.Success {
+				turn.lastError = ""
+			} else if raw.FinalError != "" {
+				turn.lastError = raw.FinalError
+			}
+		}
+
+	case "agent_end":
 		var final string
+		var msgErr string
 		if len(raw.Messages) > 0 {
 			var msgs []json.RawMessage
 			if json.Unmarshal(raw.Messages, &msgs) == nil {
 				for i := len(msgs) - 1; i >= 0; i-- {
-					if t := extractMessageText(msgs[i]); t != "" {
+					t, stopReason, errMsg := inspectAssistantMessage(msgs[i])
+					if msgErr == "" && (stopReason == "error" || stopReason == "aborted") {
+						msgErr = errMsg
+						if msgErr == "" {
+							msgErr = stopReason
+						}
+					}
+					if t != "" {
 						final = t
 						break
 					}
 				}
 			}
 		}
+		if turn != nil {
+			if final != "" {
+				turn.buf.Reset()
+				turn.buf.WriteString(final)
+			}
+			if raw.Error != "" {
+				turn.lastError = raw.Error
+			} else if msgErr != "" && turn.lastError == "" {
+				turn.lastError = msgErr
+			}
+		}
+		if usesSettled {
+			// Pi may still perform automatic retries, overflow recovery, compaction, or queued follow-ups.
+			return nil, "", false, nil
+		}
 		var err error
 		if raw.Error != "" {
 			err = errors.New(raw.Error)
+		} else if msgErr != "" {
+			err = errors.New(msgErr)
+		} else if turn != nil && turn.lastError != "" {
+			err = errors.New(turn.lastError)
 		}
 		return nil, final, true, err
+
+	case "agent_settled":
+		var err error
+		switch {
+		case raw.Aborted:
+			err = context.Canceled
+		case raw.Error != "":
+			err = errors.New(raw.Error)
+		case turn != nil && turn.lastError != "":
+			err = errors.New(turn.lastError)
+		}
+		return nil, "", true, err
 	}
 	return nil, "", false, nil
 }
 
-func extractMessageText(raw json.RawMessage) string {
+func inspectAssistantMessage(raw json.RawMessage) (text string, stopReason string, errorMessage string) {
 	if len(raw) == 0 {
-		return ""
+		return "", "", ""
 	}
 	var msg struct {
-		Role    string          `json:"role"`
-		Content json.RawMessage `json:"content"`
+		Role         string          `json:"role"`
+		Content      json.RawMessage `json:"content"`
+		StopReason   string          `json:"stopReason"`
+		ErrorMessage string          `json:"errorMessage"`
 	}
 	if json.Unmarshal(raw, &msg) != nil || (msg.Role != "" && msg.Role != "assistant") {
-		return ""
+		return "", "", ""
 	}
+	stopReason = msg.StopReason
+	errorMessage = strings.TrimSpace(msg.ErrorMessage)
 	var str string
 	if json.Unmarshal(msg.Content, &str) == nil {
-		return str
+		return str, stopReason, errorMessage
 	}
 	var blocks []struct {
 		Type string `json:"type"`
@@ -427,13 +637,16 @@ func extractMessageText(raw json.RawMessage) string {
 				parts = append(parts, b.Text)
 			}
 		}
-		return strings.Join(parts, "")
+		return strings.Join(parts, ""), stopReason, errorMessage
 	}
-	return ""
+	return "", stopReason, errorMessage
 }
 
 func classifyPiToolAction(name string) string {
 	lower := strings.ToLower(strings.TrimSpace(name))
+	if strings.HasPrefix(lower, "mcp__") {
+		return "mcp"
+	}
 	switch lower {
 	case "read", "read_file", "view", "view_file":
 		return "read"
@@ -443,7 +656,7 @@ func classifyPiToolAction(name string) string {
 		return "list"
 	case "edit", "write", "patch", "apply_patch", "write_file", "edit_file":
 		return "edit"
-	case "bash", "shell", "exec", "terminal", "command":
+	case "bash", "shell", "powershell", "codemode", "exec", "terminal", "command":
 		return "run"
 	case "web_search", "fetch", "web_fetch":
 		return "web"
@@ -572,6 +785,19 @@ func (s *rpcSession) writeJSON(ctx context.Context, v any) error {
 	return err
 }
 
+func parseDisposition(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var d struct {
+		Disposition string `json:"disposition"`
+	}
+	if json.Unmarshal(raw, &d) == nil {
+		return d.Disposition
+	}
+	return ""
+}
+
 func (s *rpcSession) RunTurn(ctx context.Context, prompt, deliverAs string, emit core.EmitFunc) (string, error) {
 	turn := &activeTurn{emit: emit, doneCh: make(chan turnOutcome, 1)}
 	s.mu.Lock()
@@ -593,6 +819,9 @@ func (s *rpcSession) RunTurn(ctx context.Context, prompt, deliverAs string, emit
 		if !resp.Success {
 			return "", errors.New(resp.Error)
 		}
+		if parseDisposition(resp.Data) == "handled" {
+			return "handled (" + cmdType + ")", nil
+		}
 		return "queued (" + cmdType + ")", nil
 	}
 	s.turn = turn
@@ -611,6 +840,13 @@ func (s *rpcSession) RunTurn(ctx context.Context, prompt, deliverAs string, emit
 	}
 	if !resp.Success {
 		return s.clearTurn(turn), errors.New(resp.Error)
+	}
+	if parseDisposition(resp.Data) == "handled" {
+		text := s.clearTurn(turn)
+		if text == "" {
+			text = "handled"
+		}
+		return text, nil
 	}
 
 	select {
@@ -680,6 +916,31 @@ func (s *rpcSession) Metrics() core.SessionMetrics {
 	}
 }
 
+func (s *rpcSession) cfgCompatibleWith(next rpcLaunchConfig) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.cfg.compatibleWith(next)
+}
+
+func (s *rpcSession) updateConfig(model, reasoning string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if model != "" {
+		s.cfg.model = model
+	}
+	if reasoning != "" {
+		s.cfg.reasoning = reasoning
+	}
+}
+
+func (s *rpcSession) closeStdin() {
+	s.closeStdinOnce.Do(func() {
+		if s.stdin != nil {
+			_ = s.stdin.Close()
+		}
+	})
+}
+
 func (s *rpcSession) stop() {
 	s.mu.Lock()
 	if s.closed {
@@ -692,14 +953,29 @@ func (s *rpcSession) stop() {
 	if s.guard != nil {
 		_ = s.guard.Close()
 	}
-	if s.cmd.Process != nil {
+	if s.cmd != nil && s.cmd.Process != nil {
 		_ = s.cmd.Process.Kill()
 	}
-	_ = s.stdin.Close()
-	_ = s.stdout.Close()
+	s.closeStdin()
+	if s.stdout != nil {
+		_ = s.stdout.Close()
+	}
 }
 
 func (s *rpcSession) Close() error {
+	// Prefer stdin EOF first so Pi/OMP can flush extensions & MCP cleanly before forced kill.
+	s.mu.Lock()
+	alreadyClosed := s.closed
+	s.mu.Unlock()
+	if !alreadyClosed {
+		s.closeStdin()
+		select {
+		case <-s.doneCh:
+			s.stop()
+			return nil
+		case <-time.After(1500 * time.Millisecond):
+		}
+	}
 	s.stop()
 	<-s.doneCh
 	return nil

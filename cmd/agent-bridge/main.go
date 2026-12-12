@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -25,7 +26,7 @@ import (
 	"github.com/antigravity/agent-bridge/internal/updater"
 )
 
-const version = "0.3.11"
+const version = "0.3.12"
 
 func main() {
 	args := os.Args[1:]
@@ -82,7 +83,17 @@ func runServeMCP(args []string) (code int) {
 	hub := core.NewHub(reg, store)
 
 	ipcSrv := ipc.NewServer(store)
-	if err := ipcSrv.Start(*pipeAddr); err != nil {
+	endpoint := *pipeAddr
+	if endpoint == "" {
+		endpoint = ipc.DefaultEndpoint()
+	}
+	err := ipcSrv.Start(endpoint)
+	if err != nil && (os.IsExist(err) || os.IsPermission(err) || errors.Is(err, syscall.EADDRINUSE)) {
+		// Another MCP process can own the shared endpoint but not this store.
+		endpoint = fmt.Sprintf("%s-%d", endpoint, os.Getpid())
+		err = ipcSrv.Start(endpoint)
+	}
+	if err != nil {
 		fmt.Fprintf(os.Stderr, "[agent-bridge] ipc listen warning: %v\n", err)
 	} else {
 		defer ipcSrv.Close()
@@ -96,6 +107,11 @@ func runServeMCP(args []string) (code int) {
 	defer hub.Close()
 
 	srv := mcp.NewServer("antigravity-agent-bridge", version, ui.HTML)
+	if err != nil {
+		srv.WaitUnavailable = true
+	} else if endpoint != ipc.DefaultEndpoint() || os.Getenv("AGENT_BRIDGE_PIPE") != "" {
+		srv.WaitEndpoint = endpoint
+	}
 	if pluginDir, err := updater.ResolvePluginDir("", ""); err == nil {
 		updater.CleanupOldArtifacts(pluginDir)
 	}
@@ -187,6 +203,21 @@ func formatWaitOutput(resp *ipc.WaitResponse, includePrompt bool, maxResultChars
 	return out
 }
 
+// The command returned by dispatch already ends in an ID. Accept options
+// appended to it as well as options before the first ID.
+func parseWaitArgs(fs *flag.FlagSet, args []string) []string {
+	var ids []string
+	for len(args) > 0 {
+		_ = fs.Parse(args)
+		if fs.NArg() == 0 {
+			break
+		}
+		ids = append(ids, fs.Arg(0))
+		args = fs.Args()[1:]
+	}
+	return ids
+}
+
 func runWait(args []string) int {
 	fs := flag.NewFlagSet("wait", flag.ExitOnError)
 	mode := fs.String("mode", "all", "wait mode: all or any")
@@ -194,9 +225,7 @@ func runWait(args []string) int {
 	includePrompt := fs.Bool("include-prompt", false, "include original dispatch prompt in output")
 	maxResultChars := fs.Int("max-result-chars", defaultWaitMaxResultChars, "max runes per task result (0 disables truncation)")
 	pipeAddr := fs.String("pipe", ipc.DefaultEndpoint(), "local Named Pipe / Unix socket endpoint")
-	_ = fs.Parse(args)
-
-	ids := fs.Args()
+	ids := parseWaitArgs(fs, args)
 	if len(ids) == 0 {
 		fmt.Fprintln(os.Stderr, "usage: agent-bridge wait [--mode all|any] [--timeout 1800] [--max-result-chars 12000] [--include-prompt] <task_id> [task_id...]")
 		return 2
@@ -205,16 +234,17 @@ func runWait(args []string) int {
 	if *timeoutSec < 1 {
 		*timeoutSec = 1
 	}
+	if int64(*timeoutSec) > int64((1<<63-1)/time.Second) {
+		fmt.Fprintln(os.Stderr, "wait: --timeout exceeds the maximum duration")
+		return 2
+	}
 	waitTimeout := time.Duration(*timeoutSec) * time.Second
 	sigCtx, stopSig := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stopSig()
-	// Give the client transport a 5s grace margin beyond the server-side wait timeout
-	// so the server can flush its structured timedOut=true JSON before the pipe closes.
-	ctx, cancel := context.WithTimeout(sigCtx, waitTimeout+5*time.Second)
-	defer cancel()
-
-	resp, err := ipc.WaitTasks(ctx, *pipeAddr, ids, *mode, waitTimeout)
-	if err != nil {
+	resp, err := ipc.WaitTasks(sigCtx, *pipeAddr, ids, *mode, waitTimeout)
+	if errors.Is(err, context.DeadlineExceeded) {
+		resp = &ipc.WaitResponse{TimedOut: true}
+	} else if err != nil {
 		fmt.Fprintf(os.Stderr, "wait failed: %v\n", err)
 		return 1
 	}

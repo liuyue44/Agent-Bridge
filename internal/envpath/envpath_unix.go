@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -113,6 +114,16 @@ func probeLoginShellPath() []string {
 	// (e.g. Homebrew shellenv) load quickly without blocking on interactive prompts.
 	cmd := exec.CommandContext(ctx, shell, args...)
 	cmd.Stdin = nil
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.WaitDelay = 300 * time.Millisecond
+	if origCancel := cmd.Cancel; origCancel != nil {
+		cmd.Cancel = func() error {
+			if cmd.Process != nil && cmd.Process.Pid > 1 {
+				_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+			}
+			return origCancel()
+		}
+	}
 	out, err := cmd.Output()
 	if err != nil {
 		return nil

@@ -81,7 +81,7 @@ func (h *Hub) DispatchAsync(req DispatchRequest) (*TaskRecord, error) {
 	var matchedTitle string
 	if req.SessionID != "" {
 		req.ReusedSession = true
-	} else if !req.NewSession && !req.AttachHot && !req.Worktree {
+	} else if !req.NewSession && !req.Worktree && (!req.AttachHot || strings.TrimSpace(req.Alias) != "") {
 		if existing, autoReused, ok := h.Store.MatchReusableSession(req, now); ok {
 			req.SessionID = existing.SessionID
 			req.Resume = true
@@ -95,6 +95,11 @@ func (h *Hub) DispatchAsync(req DispatchRequest) (*TaskRecord, error) {
 				req.Alias = existing.Alias
 			}
 		}
+	}
+	if req.AttachHot && req.SessionID == "" {
+		h.mu.Unlock()
+		cancel()
+		return nil, fmt.Errorf("attach_hot requires session_id or a matching hot session alias")
 	}
 
 	isNewPluginSession := req.SessionID == "" && !req.Resume && !req.AttachHot
