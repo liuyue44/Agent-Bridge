@@ -259,6 +259,8 @@ func (h *Hub) runTask(ctx context.Context, cancel context.CancelFunc, ad Adapter
 		ev.SessionKey = currentKey
 		var activity string
 		switch ev.Kind {
+		case EventStatus:
+			activity = ev.Text
 		case EventToolStart:
 			activity = formatToolActivity(ev.ToolAction, ev.ToolName, false)
 		case EventToolEnd:

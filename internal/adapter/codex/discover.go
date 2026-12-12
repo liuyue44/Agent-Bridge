@@ -43,13 +43,20 @@ func (v cliVersion) newerThan(other cliVersion) bool {
 	return slices.Compare(v.numbers[:], other.numbers[:]) > 0
 }
 
+var registryCLIPaths = readRegistryCLIPaths
+
 // ResolveBinary finds Codex without starting it. Version is inferred from a
 // versioned install directory when available.
 func ResolveBinary() (path string, version string, err error) {
-	if override := expandTilde(os.Getenv("CODEX_CLI_PATH")); isFile(override) {
-		path, err = filepath.Abs(override)
-		v, _ := parseCLIVersion(filepath.Base(filepath.Dir(path)))
-		return path, v.value, err
+	// An explicitly empty value disables overrides, including the live registry.
+	if env, set := os.LookupEnv("CODEX_CLI_PATH"); !set || env != "" {
+		for _, candidate := range append(registryCLIPaths(), env) {
+			if override := expandTilde(candidate); isFile(override) {
+				path, err = filepath.Abs(override)
+				v, _ := parseCLIVersion(filepath.Base(filepath.Dir(path)))
+				return path, v.value, err
+			}
+		}
 	}
 
 	if local := os.Getenv("LOCALAPPDATA"); local != "" {

@@ -2,6 +2,15 @@
 
 本文件记录 **Antigravity Agent Bridge** 各版本的主要功能更新与问题修复。
 
+## v0.3.11 (2026-12-12)
+
+### 问题修复与兼容完善
+- **Windows 实时读取注册表 `CODEX_CLI_PATH`（切换 Codex 内核免重启）**：`ResolveBinary()` 在 Windows 上改为实时查询 `HKCU\Environment` 与 `HKLM\...\Environment` 中的 `CODEX_CLI_PATH`（支持 `EXPAND_SZ` 环境变量展开与 `~/` 展开），有效注册表路径优先于父进程残留的旧环境变量；同时 `HealthCache.CheckPath` 改为按当前解析路径维度缓存探测结果，避免切内核后仍拉起旧版 CLI（如误用 `0.174.0` 导致上游拒绝 `gpt-6.3-astra`）或看板长期显示旧版本号；进程显式传入空值 `CODEX_CLI_PATH=""` 时保持禁用全部覆盖。
+- **透出 Codex `app-server` 上游重试状态**：收到 `willRetry: true` 的 `error` 通知时不再静默丢弃，去重后通过 `EventStatus`（`正在重试 · ...`）同步更新会话 `LastActivity` 并在看板时间线底部实时展示，恢复正常输出时自动重置并隐藏，彻底消除上游 503/限流退避重试期间看板“无声卡死”的观感。
+- **补全 `gpt-6.3-astra` 推理强度兜底与工具描述**：前端 `DEFAULT_EFFORTS.codex` 补入 `persistent`，MCP 工具 `agent_dispatch` 的 `reasoning_effort` 参数说明同步补入 `ultra, persistent`。
+
+---
+
 ## v0.3.10 (2026-12-08)
 
 ### 新增与调度优化

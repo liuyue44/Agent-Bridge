@@ -70,7 +70,7 @@ const MANUAL_DISPATCH_RULE =
   "除非我明确点名要求使用 Codex、OMP 或 Pi，否则所有编码、排查与修改任务都由你直接完成，不要主动调用 `agent_dispatch`。";
 
 const DEFAULT_EFFORTS: Record<AgentKind, string[]> = {
-  codex: ["low", "medium", "high", "xhigh", "max", "ultra"],
+  codex: ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"],
   omp: ["off", "minimal", "low", "medium", "high", "xhigh", "max", "auto"],
   pi: ["off", "minimal", "low", "medium", "high", "xhigh", "max"],
 };
@@ -579,8 +579,8 @@ const MessageBlock = React.memo(function MessageBlock({
 const TIMELINE_PAGE_SIZE = 60;
 
 function ChatTimeline({
-  session, blocks, loading, ...actions
-}: TimelineActions & { session: SessionInfo; blocks: StreamBlock[]; loading: boolean }) {
+  session, blocks, loading, showStatus, ...actions
+}: TimelineActions & { session: SessionInfo; blocks: StreamBlock[]; loading: boolean; showStatus: boolean }) {
   const [visibleCount, setVisibleCount] = useState(TIMELINE_PAGE_SIZE);
   const timelineRef = useRef<HTMLDivElement>(null);
   const stickBottomRef = useRef(true);
@@ -647,7 +647,7 @@ function ChatTimeline({
               {...actions}
             />
           ))}
-          {isRunning && !hasLiveTrace && (
+          {isRunning && (!hasLiveTrace || showStatus) && (
             <div className="live-activity-bar">
               <span className="dot running" />
               <span>{session.lastActivity || "正在思考并执行中…"}</span>
@@ -942,7 +942,7 @@ export function AppView() {
   }, []);
 
   useEffect(() => {
-    const app = new App({ name: "Antigravity Agent Bridge", version: "0.3.10" }, {});
+    const app = new App({ name: "Antigravity Agent Bridge", version: "0.3.11" }, {});
     appRef.current = app;
     receivedSnapshotRef.current = false;
     let alive = true;
@@ -2027,6 +2027,7 @@ export function AppView() {
                 key={activeSession.key}
                 session={activeSession}
                 blocks={blocks}
+                showStatus={events?.at(-1)?.kind === "status"}
                 loading={loadingHistoryKey === activeSession.key}
                 onOpenLink={handleOpenLink}
                 copyText={copyText}
@@ -2267,7 +2268,7 @@ export function AppView() {
                               : "completed"
                         }`}
                       />
-                      <strong>v{updateInfo?.currentVersion || "0.3.10"}</strong>
+                      <strong>v{updateInfo?.currentVersion || "0.3.11"}</strong>
                       {updateInfo?.restartRequired && updateInfo.appliedVersion ? (
                         <span className="mono-metric" style={{ color: "var(--ok, #34d399)" }}>
                           已安装 v{updateInfo.appliedVersion}（请开关插件重载）

@@ -16,9 +16,14 @@ type HealthCache struct {
 }
 
 func (c *HealthCache) Check(ctx context.Context, probe func(context.Context) (string, string, error)) (string, string, error) {
+	return c.CheckPath(ctx, "", probe)
+}
+
+// CheckPath reuses the probe only while the resolved CLI path is unchanged.
+func (c *HealthCache) CheckPath(ctx context.Context, bin string, probe func(context.Context) (string, string, error)) (string, string, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if time.Now().Before(c.expires) {
+	if (bin == "" || bin == c.path) && time.Now().Before(c.expires) {
 		return c.version, c.path, c.err
 	}
 	if err := ctx.Err(); err != nil {

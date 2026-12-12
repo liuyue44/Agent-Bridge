@@ -22,7 +22,7 @@ import (
 	"github.com/antigravity/agent-bridge/internal/proclimit"
 )
 
-const bridgeClientVersion = "0.3.10"
+const bridgeClientVersion = "0.3.11"
 
 type syncBuffer struct {
 	mu  sync.Mutex
@@ -514,6 +514,7 @@ type appStreamState struct {
 	lastMsg           string
 	imgPaths          []string
 	streamErr         error
+	lastRetry         string
 	sawReasoningDelta map[string]bool
 	sawPlanDelta      map[string]bool
 	outBytes          map[string]int
@@ -882,6 +883,9 @@ func handleAppServerNotification(
 	emit core.EmitFunc,
 	st *appStreamState,
 ) bool {
+	if strings.HasPrefix(method, "item/") {
+		st.lastRetry = ""
+	}
 	if method == "item/commandExecution/outputDelta" || method == "item/fileChange/outputDelta" {
 		var p struct {
 			ItemID string `json:"itemId"`
@@ -1052,8 +1056,13 @@ func handleAppServerNotification(
 				Message string `json:"message"`
 			} `json:"error"`
 		}
-		if json.Unmarshal(params, &p) == nil && !p.WillRetry && p.Error != nil && p.Error.Message != "" {
-			st.streamErr = errors.New(p.Error.Message)
+		if json.Unmarshal(params, &p) == nil && p.Error != nil && p.Error.Message != "" {
+			if !p.WillRetry {
+				st.streamErr = errors.New(p.Error.Message)
+			} else if msg := core.CompactOneLine(p.Error.Message, 160); emit != nil && msg != st.lastRetry {
+				st.lastRetry = msg
+				emit(core.Event{Kind: core.EventStatus, SessionID: sessID, Text: "正在重试 · " + msg})
+			}
 		}
 
 	case "turn/completed":

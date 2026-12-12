@@ -13,6 +13,32 @@ import (
 	"github.com/klauspost/compress/zstd"
 )
 
+func TestResolveBinaryRegistryOverride(t *testing.T) {
+	local := t.TempDir()
+	old := filepath.Join(local, "OpenAI", "Codex", "cli-0.174.0", "codex.exe")
+	fresh := filepath.Join(local, "cli-0.177.3", "codex.exe")
+	for _, bin := range []string{old, fresh} {
+		if err := os.MkdirAll(filepath.Dir(bin), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(bin, nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	original := registryCLIPaths
+	t.Cleanup(func() { registryCLIPaths = original })
+	registryCLIPaths = func() []string { return []string{fresh} }
+	t.Setenv("LOCALAPPDATA", local)
+	t.Setenv("CODEX_CLI_PATH", old)
+	if path, ver, err := ResolveBinary(); err != nil || path != fresh || ver != "0.177.3" {
+		t.Fatalf("expected live registry path, got %q %q %v", path, ver, err)
+	}
+	t.Setenv("CODEX_CLI_PATH", "")
+	if path, _, err := ResolveBinary(); err != nil || path != old {
+		t.Fatalf("expected standard install with overrides disabled, got %q %v", path, err)
+	}
+}
+
 func TestResolveBinarySemVer(t *testing.T) {
 	tmp := t.TempDir()
 	for _, ver := range []string{"cli-0.160.1", "cli-0.168.0-alpha.1", "cli-0.167.2"} {
@@ -354,6 +380,21 @@ func TestModelCacheUsesShortCooldownWhenRPCFails(t *testing.T) {
 	ttlRemaining := time.Until(ad.models.expires)
 	if ttlRemaining > modelCacheTTL+time.Minute {
 		t.Fatalf("failed RPC fallback must not lock 60m cache, got TTL %v", ttlRemaining)
+	}
+}
+
+func TestAppServerRetryStatus(t *testing.T) {
+	var events []core.Event
+	emit := func(ev core.Event) { events = append(events, ev) }
+	st := newAppStreamState()
+	params := []byte(`{"willRetry":true,"error":{"message":"503 Service Unavailable"}}`)
+	for range 2 {
+		if handleAppServerNotification("error", params, "s1", "t1", emit, st) || st.streamErr != nil {
+			t.Fatalf("retry ended the turn: %v", st.streamErr)
+		}
+	}
+	if len(events) != 1 || events[0].Kind != core.EventStatus || events[0].SessionID != "s1" || !strings.Contains(events[0].Text, "503") {
+		t.Fatalf("expected one retry status, got %+v", events)
 	}
 }
 

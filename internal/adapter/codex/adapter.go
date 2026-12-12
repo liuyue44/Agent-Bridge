@@ -45,15 +45,11 @@ func (a *Adapter) Kind() core.AgentKind { return core.AgentCodex }
 func (a *Adapter) DisplayName() string  { return "Codex" }
 
 func (a *Adapter) CheckHealth(ctx context.Context) (string, string, error) {
-	return a.health.Check(ctx, probeHealth)
-}
-
-func probeHealth(ctx context.Context) (string, string, error) {
 	bin, ver, err := ResolveBinary()
-	if err != nil {
-		return "", "", err
+	if err != nil || ver != "" {
+		return ver, bin, err
 	}
-	if ver == "" {
+	return a.health.CheckPath(ctx, bin, func(ctx context.Context) (string, string, error) {
 		cmd := exec.CommandContext(ctx, bin, "--version")
 		proclimit.ConfigureCmd(cmd)
 		if env := envpath.EnvWithPrependDir(bin); env != nil {
@@ -63,8 +59,8 @@ func probeHealth(ctx context.Context) (string, string, error) {
 		if runErr == nil {
 			ver = strings.TrimSpace(string(out))
 		}
-	}
-	return ver, bin, nil
+		return ver, bin, nil
+	})
 }
 
 func (a *Adapter) Dispatch(ctx context.Context, req core.DispatchRequest, emit core.EmitFunc) (string, string, error) {

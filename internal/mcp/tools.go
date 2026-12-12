@@ -286,7 +286,7 @@ func RegisterBridgeTools(s *Server, hub *core.Hub, upd *updater.Manager) {
 				"deliver_as":       map[string]any{"type": "string", "enum": []string{"", "steer", "followUp"}},
 				"cwd":              map[string]any{"type": "string", "description": "Working directory for the external agent."},
 				"model":            map[string]any{"type": "string", "description": "Optional model override (call agent_list_models to inspect available models)."},
-				"reasoning_effort": map[string]any{"type": "string", "description": "Optional reasoning/thinking level (e.g. low, medium, high, xhigh, max)."},
+				"reasoning_effort": map[string]any{"type": "string", "description": "Optional reasoning/thinking level (e.g. low, medium, high, xhigh, max, ultra, persistent)."},
 				"sandbox":          map[string]any{"type": "string", "enum": []string{"read-only", "workspace-write", "danger-full-access"}, "description": "Permission boundary chosen by the coordinator Gemini (defaults to read-only)."},
 				"tools":            map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 				"images":           map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional reference image paths for Codex vision or image editing."},
