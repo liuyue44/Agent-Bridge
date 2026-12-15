@@ -139,7 +139,7 @@ func TestReadRolloutHistory(t *testing.T) {
 		`{"timestamp":"2026-11-27T10:00:02Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"你好，有什么可以帮你？"}]}}` + "\n"
 	_ = os.WriteFile(p, []byte(lines), 0o644)
 
-	msgs, err := readRolloutHistory(context.Background(), p, 20)
+	msgs, err := readRolloutHistory(context.Background(), p, 20, core.DefaultRenderMaxKB<<10)
 	if err != nil || len(msgs) != 2 || msgs[0].Role != "user" || msgs[1].Text != "你好，有什么可以帮你？" {
 		t.Fatalf("unexpected rollout history: %+v err=%v", msgs, err)
 	}
@@ -198,7 +198,7 @@ func TestDiscoverAndReadZstRollout(t *testing.T) {
 	if err != nil || len(list) != 1 || list[0].SessionID != "tid-zst" || list[0].Title != "整理 SDR 资料" {
 		t.Fatalf("expected zst session discovered, got %+v err=%v", list, err)
 	}
-	msgs, err := ad.LoadHistory(context.Background(), "tid-zst", 20)
+	msgs, err := ad.LoadHistory(context.Background(), "tid-zst", 20, core.DefaultRenderMaxKB<<10)
 	if err != nil || len(msgs) != 2 || msgs[1].Text != "已整理完成" {
 		t.Fatalf("expected zst history loaded, got %+v err=%v", msgs, err)
 	}
@@ -346,21 +346,25 @@ func TestCopyFileSamePathDoesNotTruncate(t *testing.T) {
 func TestReadRolloutHistoryUTF8SafeTruncation(t *testing.T) {
 	dir := t.TempDir()
 	rollout := filepath.Join(dir, "rollout-2026-12-07T00-00-00-11111111-1111-1111-1111-111111111111.jsonl")
-	// 5000 three-byte Chinese chars = 15000 bytes (> 12 KiB maxText), deliberately crossing byte boundary.
-	longText := strings.Repeat("汉", 5000)
+	const maxText = 16 << 10 // falls inside a three-byte rune
+	longText := strings.Repeat("汉", 6000)
 	line := `{"timestamp":"2026-12-07T00:00:00Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"` + longText + `"}]}}` + "\n"
 	if err := os.WriteFile(rollout, []byte(line), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	msgs, err := readRolloutHistory(context.Background(), rollout, 20)
+	msgs, err := readRolloutHistory(context.Background(), rollout, 20, maxText)
 	if err != nil || len(msgs) != 1 {
 		t.Fatalf("readRolloutHistory: len=%d err=%v", len(msgs), err)
 	}
 	if !utf8.ValidString(msgs[0].Text) {
 		t.Fatalf("truncated rollout history produced invalid UTF-8")
 	}
-	if !strings.HasSuffix(msgs[0].Text, "\n… [truncated]") {
-		t.Fatalf("expected truncation suffix, got tail %q", msgs[0].Text[len(msgs[0].Text)-30:])
+	if msgs[0].Text != longText[:maxText-1]+"\n… [truncated]" {
+		t.Fatalf("unexpected truncated length: %d", len(msgs[0].Text))
+	}
+	msgs, err = readRolloutHistory(context.Background(), rollout, 20, 0)
+	if err != nil || len(msgs) != 1 || msgs[0].Text != longText {
+		t.Fatalf("expected full rollout text, len=%d err=%v", len(msgs), err)
 	}
 }
 
@@ -451,7 +455,7 @@ func TestReadRolloutHistoryToolClassificationAndOutput(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	msgs, err := readRolloutHistory(context.Background(), p, 20)
+	msgs, err := readRolloutHistory(context.Background(), p, 20, core.DefaultRenderMaxKB<<10)
 	if err != nil || len(msgs) != 2 {
 		t.Fatalf("expected 2 tool history entries, got %+v err=%v", msgs, err)
 	}

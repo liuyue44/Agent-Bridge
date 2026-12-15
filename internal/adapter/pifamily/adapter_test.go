@@ -67,9 +67,28 @@ func TestReadSessionHistoryAndCleanTitle(t *testing.T) {
 		`{"type":"message","timestamp":"2026-10-29T11:41:54Z","message":{"role":"assistant","content":[{"type":"thinking","thinking":"plan"},{"type":"text","text":"明白，说中文。"}]}}` + "\n"
 	_ = os.WriteFile(p, []byte(lines), 0o644)
 
-	msgs, err := readSessionHistory(context.Background(), p, 20)
+	msgs, err := readSessionHistory(context.Background(), p, 20, core.DefaultRenderMaxKB<<10)
 	if err != nil || len(msgs) != 3 || msgs[0].Role != "user" || msgs[1].Role != "thinking" || msgs[2].Text != "明白，说中文。" {
 		t.Fatalf("unexpected session history: %+v err=%v", msgs, err)
+	}
+}
+
+func TestReadSessionHistoryRenderLimit(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "s.jsonl")
+	text := strings.Repeat("汉", 6000)
+	line := `{"type":"message","message":{"role":"assistant","content":"` + text + `"}}`
+	if err := os.WriteFile(p, []byte(line), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	const maxText = 16 << 10
+	for _, tc := range []struct {
+		limit int
+		want  string
+	}{{maxText, text[:maxText-1] + "\n… [truncated]"}, {0, text}} {
+		msgs, err := readSessionHistory(context.Background(), p, 20, tc.limit)
+		if err != nil || len(msgs) != 1 || msgs[0].Text != tc.want {
+			t.Fatalf("unexpected history for limit %d: len=%d err=%v", tc.limit, len(msgs), err)
+		}
 	}
 }
 
@@ -79,7 +98,7 @@ func TestReadSessionHistoryToolsAndTailBuffer(t *testing.T) {
 		`{"type":"message","timestamp":"2026-12-08T10:00:01Z","message":{"role":"toolResult","toolCallId":"tc-1","toolName":"bash","isError":true,"content":[{"type":"text","text":"\u001b[31merror: no match\u001b[0m"}]}}` + "\n"
 	_ = os.WriteFile(p, []byte(lines), 0o644)
 
-	msgs, err := readSessionHistory(context.Background(), p, 20)
+	msgs, err := readSessionHistory(context.Background(), p, 20, core.DefaultRenderMaxKB<<10)
 	if err != nil || len(msgs) != 1 {
 		t.Fatalf("expected 1 tool history entry, got %+v err=%v", msgs, err)
 	}
@@ -205,7 +224,7 @@ func TestPiSessionHeaderAndTreeBranchHistory(t *testing.T) {
 	if !ok || info.Title != "Renamed via /name" || info.Thinking != "high" {
 		t.Fatalf("unexpected header: ok=%v info=%+v", ok, info)
 	}
-	msgs, err := readSessionHistory(context.Background(), p, 20)
+	msgs, err := readSessionHistory(context.Background(), p, 20, core.DefaultRenderMaxKB<<10)
 	if err != nil || len(msgs) != 3 {
 		t.Fatalf("expected 3 active-branch messages (excluding abandoned branch), got %+v err=%v", msgs, err)
 	}

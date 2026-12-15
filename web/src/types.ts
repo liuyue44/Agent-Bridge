@@ -6,7 +6,9 @@ export interface ResourcePolicy {
   softWarnMb: number;
   hardLimitMb: number;
   waitTimeoutSec?: number;
+  waitMaxResultChars?: number;
   reuseWindowSec?: number;
+  renderMaxKb?: number;
 }
 
 export interface SubagentInfo {

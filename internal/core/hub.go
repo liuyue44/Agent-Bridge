@@ -589,7 +589,7 @@ func (h *Hub) LoadHistory(ctx context.Context, agent AgentKind, sessionID string
 	if limit <= 0 || limit > 200 {
 		limit = 80
 	}
-	return loader.LoadHistory(ctx, sessionID, limit)
+	return loader.LoadHistory(ctx, sessionID, limit, h.Store.RenderMaxBytes())
 }
 
 func (h *Hub) ListModels(ctx context.Context, agent AgentKind, refresh bool) map[AgentKind][]ModelInfo {

@@ -194,7 +194,7 @@ func formatShellArg(goos, arg string) string {
 	return `'` + strings.ReplaceAll(arg, `'`, `'\''`) + `'`
 }
 
-func formatWaitCommand(goos, exePath, pipeEndpoint string, waitTimeout int, taskID string) string {
+func formatWaitCommand(goos, exePath, pipeEndpoint string, waitTimeout, waitMaxResultChars int, taskID string) string {
 	var cmd string
 	if isSimpleShellToken(goos, exePath) {
 		cmd = exePath
@@ -209,6 +209,9 @@ func formatWaitCommand(goos, exePath, pipeEndpoint string, waitTimeout int, task
 	}
 	if waitTimeout != core.DefaultWaitTimeoutSec {
 		cmd += fmt.Sprintf(" --timeout %d", waitTimeout)
+	}
+	if waitMaxResultChars != 0 && waitMaxResultChars != core.DefaultWaitMaxResultChars {
+		cmd += fmt.Sprintf(" --max-result-chars %d", max(0, waitMaxResultChars))
 	}
 	return cmd + " " + taskID
 }
@@ -401,24 +404,26 @@ func RegisterBridgeTools(s *Server, hub *core.Hub, upd *updater.Manager) {
 			if err != nil {
 				return nil, err
 			}
-			waitTimeout := hub.Store.Policy().WaitTimeoutSec
+			policy := hub.Store.Policy()
+			waitTimeout := policy.WaitTimeoutSec
 			if waitTimeout <= 0 {
 				waitTimeout = core.DefaultWaitTimeoutSec
 			}
 			payload := map[string]any{
-				"taskId":         task.ID,
-				"agent":          task.Agent,
-				"sessionKey":     task.SessionKey,
-				"sessionId":      task.SessionID,
-				"mode":           task.Mode,
-				"status":         task.Status,
-				"reusedSession":  task.ReusedSession,
-				"waitTimeoutSec": waitTimeout,
+				"taskId":             task.ID,
+				"agent":              task.Agent,
+				"sessionKey":         task.SessionKey,
+				"sessionId":          task.SessionID,
+				"mode":               task.Mode,
+				"status":             task.Status,
+				"reusedSession":      task.ReusedSession,
+				"waitTimeoutSec":     waitTimeout,
+				"waitMaxResultChars": max(0, policy.WaitMaxResultChars),
 			}
 			if s.WaitUnavailable {
 				payload["waitUnavailable"] = true
 			} else {
-				payload["waitCommand"] = formatWaitCommand(runtime.GOOS, exePath, s.WaitEndpoint, waitTimeout, task.ID)
+				payload["waitCommand"] = formatWaitCommand(runtime.GOOS, exePath, s.WaitEndpoint, waitTimeout, policy.WaitMaxResultChars, task.ID)
 			}
 			if task.AutoReused {
 				payload["autoReused"] = true
@@ -709,10 +714,7 @@ func RegisterBridgeTools(s *Server, hub *core.Hub, upd *updater.Manager) {
 				Message     string            `json:"message"`
 				Model       string            `json:"model"`
 				Reasoning   string            `json:"reasoning"`
-				SoftWarnMB     int               `json:"softWarnMb"`
-				HardLimitMB    int               `json:"hardLimitMb"`
-				WaitTimeoutSec int               `json:"waitTimeoutSec"`
-				ReuseWindowSec int               `json:"reuseWindowSec"`
+				core.ResourcePolicy
 			}
 			if err := json.Unmarshal(raw, &in); err != nil {
 				return nil, err
@@ -742,12 +744,7 @@ func RegisterBridgeTools(s *Server, hub *core.Hub, upd *updater.Manager) {
 				return TextResult("ok", map[string]any{"aborted": n}), nil
 			}
 			if in.Action == "set_policy" {
-				pol := hub.Store.SetPolicy(core.ResourcePolicy{
-					SoftWarnMB:     in.SoftWarnMB,
-					HardLimitMB:    in.HardLimitMB,
-					WaitTimeoutSec: in.WaitTimeoutSec,
-					ReuseWindowSec: in.ReuseWindowSec,
-				})
+				pol := hub.Store.SetPolicy(in.ResourcePolicy)
 				return TextResult("ok", map[string]any{"policy": pol}), nil
 			}
 			if in.Action == "rename" && in.Agent != "" && in.SessionID != "" {

@@ -313,7 +313,7 @@ func cleanDisplayText(s string) string {
 	return strings.TrimSpace(b.String())
 }
 
-func readSessionHistory(ctx context.Context, path string, limit int) ([]core.HistoryMessage, error) {
+func readSessionHistory(ctx context.Context, path string, limit, maxText int) ([]core.HistoryMessage, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -324,7 +324,6 @@ func readSessionHistory(ctx context.Context, path string, limit int) ([]core.His
 	defer f.Close()
 
 	const maxLine = 16 << 20
-	const maxText = 12 << 10
 	const maxToolOut = 6 << 10
 
 	type parsedItem struct {
@@ -342,7 +341,7 @@ func readSessionHistory(ctx context.Context, path string, limit int) ([]core.His
 	}
 
 	truncateText := func(s string) string {
-		if len(s) <= maxText {
+		if maxText <= 0 || len(s) <= maxText {
 			return s
 		}
 		end := maxText

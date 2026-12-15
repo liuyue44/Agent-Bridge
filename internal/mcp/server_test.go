@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -201,10 +202,10 @@ func TestAppOnboardingDismissFlow(t *testing.T) {
 	if r3["onboardingSeen"] != true {
 		t.Fatalf("expected persisted onboardingSeen=true in next snapshot, got %#v", r3)
 	}
-	r4 := call(`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"app_control","arguments":{"action":"set_policy","softWarnMb":1536,"hardLimitMb":0,"waitTimeoutSec":3600}}}`)
+	r4 := call(`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"app_control","arguments":{"action":"set_policy","softWarnMb":1536,"hardLimitMb":0,"waitTimeoutSec":3600,"waitMaxResultChars":48000,"renderMaxKb":128}}}`)
 	pol, ok := r4["policy"].(map[string]any)
-	if !ok || pol["waitTimeoutSec"] != float64(3600) {
-		t.Fatalf("expected waitTimeoutSec=3600 in set_policy response, got %#v", r4)
+	if !ok || pol["waitTimeoutSec"] != float64(3600) || pol["waitMaxResultChars"] != float64(48000) || pol["renderMaxKb"] != float64(128) {
+		t.Fatalf("unexpected set_policy response: %#v", r4)
 	}
 
 	// agent_open_board must resolve migrated pending-<taskId> focus keys to the real sessionKey.
@@ -229,22 +230,70 @@ func TestAppOnboardingDismissFlow(t *testing.T) {
 	}
 }
 
+type waitTestAdapter struct{ core.Adapter }
+
+func (waitTestAdapter) Kind() core.AgentKind { return core.AgentCodex }
+func (waitTestAdapter) DisplayName() string  { return "Codex" }
+func (waitTestAdapter) CheckHealth(context.Context) (string, string, error) {
+	return "", "", nil
+}
+func (waitTestAdapter) ListModels(context.Context, bool) ([]core.ModelInfo, error) {
+	return nil, nil
+}
+func (waitTestAdapter) DiscoverSessions(context.Context, int) ([]core.SessionInfo, error) {
+	return nil, nil
+}
+func (waitTestAdapter) Dispatch(context.Context, core.DispatchRequest, core.EmitFunc) (string, string, error) {
+	return "", "done", nil
+}
+
+func TestDispatchWaitResultPolicy(t *testing.T) {
+	hub := core.NewHub(core.NewRegistry(), core.NewStore(""))
+	defer hub.Close()
+	hub.Registry.Register(waitTestAdapter{})
+	srv := NewServer("test-bridge", "test", nil)
+	RegisterBridgeTools(srv, hub, nil)
+
+	for _, tc := range []struct{ policy, want int }{{24000, 24000}, {-1, 0}} {
+		args := fmt.Sprintf(`{"action":"set_policy","waitMaxResultChars":%d}`, tc.policy)
+		if _, err := srv.toolIndex["app_control"].Handler(t.Context(), json.RawMessage(args)); err != nil {
+			t.Fatal(err)
+		}
+		res, err := srv.toolIndex["agent_dispatch"].Handler(t.Context(), json.RawMessage(`{"agent":"codex","prompt":"test","new_session":true}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var payload map[string]any
+		if err := json.Unmarshal([]byte(res.Content[0].Text), &payload); err != nil {
+			t.Fatal(err)
+		}
+		suffix := fmt.Sprintf(" --max-result-chars %d %s", tc.want, payload["taskId"])
+		cmd, _ := payload["waitCommand"].(string)
+		if payload["waitMaxResultChars"] != float64(tc.want) || !strings.HasSuffix(cmd, suffix) {
+			t.Fatalf("unexpected dispatch for limit %d: %v", tc.policy, payload)
+		}
+	}
+}
+
 func TestFormatWaitCommandAndSessionLimit(t *testing.T) {
-	if got := formatWaitCommand("windows", `C:\Users\20642\bin\agent-bridge.exe`, "", core.DefaultWaitTimeoutSec, "tsk_1"); got != `C:\Users\20642\bin\agent-bridge.exe wait tsk_1` {
+	if got := formatWaitCommand("windows", `C:\Users\20642\bin\agent-bridge.exe`, "", core.DefaultWaitTimeoutSec, core.DefaultWaitMaxResultChars, "tsk_1"); got != `C:\Users\20642\bin\agent-bridge.exe wait tsk_1` {
 		t.Fatalf("unexpected clean Windows waitCommand: %q", got)
 	}
-	if got := formatWaitCommand("windows", `C:\Users\John Doe\bin\agent-bridge.exe`, `\\.\pipe\bridge-9`, 600, "tsk_2"); got != `& 'C:\Users\John Doe\bin\agent-bridge.exe' wait --pipe \\.\pipe\bridge-9 --timeout 600 tsk_2` {
+	if got := formatWaitCommand("windows", `C:\Users\John Doe\bin\agent-bridge.exe`, `\\.\pipe\bridge-9`, 600, 48000, "tsk_2"); got != `& 'C:\Users\John Doe\bin\agent-bridge.exe' wait --pipe \\.\pipe\bridge-9 --timeout 600 --max-result-chars 48000 tsk_2` {
 		t.Fatalf("unexpected spaced Windows waitCommand: %q", got)
 	}
-	if got := formatWaitCommand("darwin", `/Users/a $b/agent-bridge`, `/tmp/my sock.sock`, core.DefaultWaitTimeoutSec, "tsk_3"); got != `'/Users/a $b/agent-bridge' wait --pipe '/tmp/my sock.sock' tsk_3` {
+	if got := formatWaitCommand("darwin", `/Users/a $b/agent-bridge`, `/tmp/my sock.sock`, core.DefaultWaitTimeoutSec, 0, "tsk_3"); got != `'/Users/a $b/agent-bridge' wait --pipe '/tmp/my sock.sock' tsk_3` {
 		t.Fatalf("unexpected Unix waitCommand: %q", got)
+	}
+	if got := formatWaitCommand("linux", "agent-bridge", "", core.DefaultWaitTimeoutSec, -1, "tsk_4"); got != "agent-bridge wait --max-result-chars 0 tsk_4" {
+		t.Fatalf("unexpected unlimited waitCommand: %q", got)
 	}
 
 	store := core.NewStore("")
 	store.UpsertSession(core.SessionInfo{Key: "codex:s1", Agent: core.AgentCodex, SessionID: "s1", Mode: core.ModeHistory})
 	store.UpsertSession(core.SessionInfo{Key: "codex:s2", Agent: core.AgentCodex, SessionID: "s2", Mode: core.ModeHistory})
 	hub := core.NewHub(core.NewRegistry(), store)
-	srv := NewServer("test-bridge", "0.3.12", func() string { return "" })
+	srv := NewServer("test-bridge", "0.3.13", func() string { return "" })
 	RegisterBridgeTools(srv, hub, nil)
 
 	var out bytes.Buffer

@@ -227,12 +227,12 @@ func (a *Adapter) DiscoverSessions(ctx context.Context, limit int) ([]core.Sessi
 	return list, err
 }
 
-func (a *Adapter) LoadHistory(ctx context.Context, sessionID string, limit int) ([]core.HistoryMessage, error) {
+func (a *Adapter) LoadHistory(ctx context.Context, sessionID string, limit, maxTextBytes int) ([]core.HistoryMessage, error) {
 	target, found, err := a.resolveSessionTarget(ctx, sessionID)
 	if err != nil || !found || !strings.HasSuffix(target, ".jsonl") {
 		return nil, err
 	}
-	return readSessionHistory(ctx, target, limit)
+	return readSessionHistory(ctx, target, limit, maxTextBytes)
 }
 
 func (a *Adapter) Dispatch(ctx context.Context, req core.DispatchRequest, emit core.EmitFunc) (string, string, error) {

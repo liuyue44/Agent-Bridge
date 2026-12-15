@@ -26,7 +26,7 @@ import (
 	"github.com/antigravity/agent-bridge/internal/updater"
 )
 
-const version = "0.3.12"
+const version = "0.3.13"
 
 func main() {
 	args := os.Args[1:]
@@ -127,7 +127,7 @@ func runServeMCP(args []string) (code int) {
 
 const (
 	defaultWaitTimeoutSec     = 1800
-	defaultWaitMaxResultChars = 12000
+	defaultWaitMaxResultChars = core.DefaultWaitMaxResultChars
 )
 
 type waitTaskOutput struct {

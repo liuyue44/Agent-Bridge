@@ -780,7 +780,7 @@ func findRollout(dir, threadID string, visit func(string) error) (string, error)
 }
 
 // LoadHistory streams recent user/assistant/tool entries from a Codex rollout file (.jsonl or .jsonl.zst).
-func (a *Adapter) LoadHistory(ctx context.Context, sessionID string, limit int) ([]core.HistoryMessage, error) {
+func (a *Adapter) LoadHistory(ctx context.Context, sessionID string, limit, maxTextBytes int) ([]core.HistoryMessage, error) {
 	path, err := FindRolloutFile(sessionID)
 	if err != nil && errors.Is(err, fs.ErrNotExist) {
 		path, err = findRollout(filepath.Join(CodexHome(), "archived_sessions"), sessionID, nil)
@@ -791,10 +791,10 @@ func (a *Adapter) LoadHistory(ctx context.Context, sessionID string, limit int) 
 		}
 		return nil, err
 	}
-	return readRolloutHistory(ctx, path, limit)
+	return readRolloutHistory(ctx, path, limit, maxTextBytes)
 }
 
-func readRolloutHistory(ctx context.Context, path string, limit int) ([]core.HistoryMessage, error) {
+func readRolloutHistory(ctx context.Context, path string, limit, maxText int) ([]core.HistoryMessage, error) {
 	r, cleanup, err := openRolloutReader(path)
 	if err != nil {
 		return nil, err
@@ -802,14 +802,13 @@ func readRolloutHistory(ctx context.Context, path string, limit int) ([]core.His
 	defer cleanup()
 
 	const maxLine = 2 << 20
-	const maxText = 12 << 10
 	const maxToolOut = 6 << 10
 	reader := bufio.NewReaderSize(r, 64<<10)
 	var msgs []core.HistoryMessage
 	toolIdxByCallID := make(map[string]int)
 
 	appendMsg := func(m core.HistoryMessage, callID string) {
-		if len(m.Text) > maxText {
+		if maxText > 0 && len(m.Text) > maxText {
 			end := maxText
 			for end > 0 && !utf8.RuneStart(m.Text[end]) {
 				end--

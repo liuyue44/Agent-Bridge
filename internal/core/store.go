@@ -18,7 +18,6 @@ import (
 const (
 	defaultRingLimit         = 4000
 	perSessionEventLimit     = 400
-	eventTextLimit           = 16 << 10
 	toolOutputLimit          = 8 << 10
 	historyLimit             = 200
 	saveDelay                = 300 * time.Millisecond
@@ -68,7 +67,13 @@ func NewStore(dataDir string) *Store {
 		owned:        make(map[SessionKey]bool),
 		tasks:        make(map[string]*TaskRecord),
 		sessEvents:   make(map[SessionKey][]Event),
-		policy:       ResourcePolicy{SoftWarnMB: 1536, HardLimitMB: 0, WaitTimeoutSec: DefaultWaitTimeoutSec, ReuseWindowSec: DefaultSessionReuseSec},
+		policy: ResourcePolicy{
+			SoftWarnMB:         1536,
+			WaitTimeoutSec:     DefaultWaitTimeoutSec,
+			WaitMaxResultChars: DefaultWaitMaxResultChars,
+			ReuseWindowSec:     DefaultSessionReuseSec,
+			RenderMaxKB:        DefaultRenderMaxKB,
+		},
 		stateVersion: 1,
 		notifyCh:     make(chan struct{}),
 	}
@@ -88,7 +93,7 @@ func (s *Store) broadcastLocked() {
 }
 
 func truncateUTF8Bytes(s string, maxBytes int) string {
-	if len(s) <= maxBytes {
+	if maxBytes <= 0 || len(s) <= maxBytes {
 		return s
 	}
 	const suffix = "\n… [truncated]"
@@ -103,11 +108,11 @@ func truncateUTF8Bytes(s string, maxBytes int) string {
 }
 
 func (s *Store) AppendEvent(ev Event) Event {
-	ev.Text = truncateUTF8Bytes(ev.Text, eventTextLimit)
 	ev.Output = truncateUTF8Bytes(ev.Output, toolOutputLimit)
 	ev.Command = truncateUTF8Bytes(ev.Command, toolOutputLimit)
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	ev.Text = truncateUTF8Bytes(ev.Text, s.policy.renderMaxBytes())
 	s.nextSeq++
 	ev.Seq = s.nextSeq
 	if ev.Timestamp.IsZero() {
@@ -138,6 +143,21 @@ func (s *Store) Policy() ResourcePolicy {
 	return s.policy
 }
 
+func normalizePolicyLimit(value, defaultValue, lower, upper int) int {
+	if value < 0 {
+		return -1
+	}
+	if value == 0 {
+		return defaultValue
+	}
+	return min(max(value, lower), upper)
+}
+
+func (p ResourcePolicy) renderMaxBytes() int { return max(p.RenderMaxKB, 0) << 10 }
+
+// RenderMaxBytes returns zero when message text is unlimited.
+func (s *Store) RenderMaxBytes() int { return s.Policy().renderMaxBytes() }
+
 func (s *Store) SetPolicy(p ResourcePolicy) ResourcePolicy {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -167,6 +187,14 @@ func (s *Store) SetPolicy(p ResourcePolicy) ResourcePolicy {
 	} else {
 		p.ReuseWindowSec = min(max(p.ReuseWindowSec, 60), 86400)
 	}
+	if p.WaitMaxResultChars == 0 {
+		p.WaitMaxResultChars = s.policy.WaitMaxResultChars
+	}
+	p.WaitMaxResultChars = normalizePolicyLimit(p.WaitMaxResultChars, DefaultWaitMaxResultChars, 2000, 200000)
+	if p.RenderMaxKB == 0 {
+		p.RenderMaxKB = s.policy.RenderMaxKB
+	}
+	p.RenderMaxKB = normalizePolicyLimit(p.RenderMaxKB, DefaultRenderMaxKB, 16, 2048)
 	s.policy = p
 	s.stateChangedLocked()
 	s.scheduleSaveLocked()
@@ -963,6 +991,8 @@ func (s *Store) load() {
 		} else {
 			pol.ReuseWindowSec = min(max(pol.ReuseWindowSec, 60), 86400)
 		}
+		pol.WaitMaxResultChars = normalizePolicyLimit(pol.WaitMaxResultChars, DefaultWaitMaxResultChars, 2000, 200000)
+		pol.RenderMaxKB = normalizePolicyLimit(pol.RenderMaxKB, DefaultRenderMaxKB, 16, 2048)
 		s.policy = pol
 	}
 	s.onboardingVersion = st.OnboardingVersion

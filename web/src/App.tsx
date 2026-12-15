@@ -300,19 +300,6 @@ function foldEventsToBlocks(
           timestamp: ev.timestamp,
         });
       }
-    } else if (ev.kind === "message" && ev.role === "assistant" && ev.text) {
-      const prev = blocks[blocks.length - 1];
-      if (prev && prev.kind === "assistant" && prev.taskId === ev.taskId) {
-        prev.text = ev.text;
-      } else {
-        blocks.push({
-          id: `m-${ev.seq}`,
-          kind: "assistant",
-          text: ev.text,
-          taskId: ev.taskId,
-          timestamp: ev.timestamp,
-        });
-      }
     } else if (ev.kind === "tool_start") {
       pushTraceStep(
         blocks,
@@ -392,14 +379,19 @@ function foldEventsToBlocks(
           ev.taskId
         );
       }
-    } else if (ev.kind === "task_done" && (ev.text || (ev.images && ev.images.length > 0))) {
+    } else if (
+      (ev.kind === "message" && ev.role === "assistant" && ev.text) ||
+      (ev.kind === "task_done" && (ev.text || ev.images?.length))
+    ) {
       const prev = blocks[blocks.length - 1];
       if (prev && prev.kind === "assistant" && prev.taskId === ev.taskId) {
-        if (ev.text) prev.text = ev.text;
+        if (ev.text && !(ev.text.length < prev.text.length && ev.text.endsWith("… [truncated]"))) {
+          prev.text = ev.text;
+        }
         if (ev.images && ev.images.length > 0) prev.images = ev.images;
       } else {
         blocks.push({
-          id: `done-${ev.seq}`,
+          id: `${ev.kind === "message" ? "m" : "done"}-${ev.seq}`,
           kind: "assistant",
           text: ev.text || "",
           images: ev.images,
@@ -671,7 +663,9 @@ export function AppView() {
     softWarnMb: 1536,
     hardLimitMb: 0,
     waitTimeoutSec: 1800,
+    waitMaxResultChars: 12000,
     reuseWindowSec: 1800,
+    renderMaxKb: 64,
   });
   const [modelsByAgent, setModelsByAgent] = useState<Partial<Record<AgentKind, ModelInfo[]>>>({});
   const [health, setHealth] = useState<AgentHealth[]>([]);
@@ -964,7 +958,7 @@ export function AppView() {
   }, []);
 
   useEffect(() => {
-    const app = new App({ name: "Antigravity Agent Bridge", version: "0.3.12" }, {});
+    const app = new App({ name: "Antigravity Agent Bridge", version: "0.3.13" }, {});
     appRef.current = app;
     receivedSnapshotRef.current = false;
     let alive = true;
@@ -1567,11 +1561,20 @@ export function AppView() {
         softWarnMb: next.softWarnMb,
         hardLimitMb: next.hardLimitMb,
         waitTimeoutSec: next.waitTimeoutSec || 1800,
+        waitMaxResultChars: next.waitMaxResultChars ?? 12000,
         reuseWindowSec: next.reuseWindowSec ?? 1800,
+        renderMaxKb: next.renderMaxKb ?? 64,
       });
-      if (res?.policy) setPolicy(res.policy);
+      if (res?.policy) {
+        setPolicy(res.policy);
+        if (res.policy.renderMaxKb !== policy.renderMaxKb) {
+          // Reload the active transcript now and other sessions on next selection.
+          setHistoryBySession({});
+        }
+      }
       flash("运行策略已保存");
     } catch (err: any) {
+      setPolicy(policy);
       flash(`策略更新失败: ${err?.message || err}`);
     }
   };
@@ -2297,7 +2300,7 @@ export function AppView() {
                               : "completed"
                         }`}
                       />
-                      <strong>v{updateInfo?.currentVersion || "0.3.12"}</strong>
+                      <strong>v{updateInfo?.currentVersion || "0.3.13"}</strong>
                       {updateInfo?.restartRequired && updateInfo.appliedVersion ? (
                         <span className="mono-metric" style={{ color: "var(--ok, #34d399)" }}>
                           已安装 v{updateInfo.appliedVersion}（请开关插件重载）
@@ -2423,6 +2426,22 @@ export function AppView() {
                   </select>
                 </div>
                 <div className="field">
+                  <label>wait 回传主控字数上限（派发时自动附带 --max-result-chars）</label>
+                  <select
+                    className="select"
+                    value={policy.waitMaxResultChars ?? 12000}
+                    onChange={(e) =>
+                      handleUpdatePolicy({ ...policy, waitMaxResultChars: Number(e.target.value) })
+                    }
+                  >
+                    <option value={12000}>12,000 字（默认）</option>
+                    <option value={24000}>24,000 字</option>
+                    <option value={48000}>48,000 字</option>
+                    <option value={100000}>100,000 字</option>
+                    <option value={-1}>不截断（直接回传全文）</option>
+                  </select>
+                </div>
+                <div className="field">
                   <label>短时同任务自动续接窗口（同目录空闲插件对话自动复用已读上下文）</label>
                   <select
                     className="select"
@@ -2436,6 +2455,23 @@ export function AppView() {
                     <option value={1800}>1800 秒（30 分钟，默认）</option>
                     <option value={3600}>3600 秒（60 分钟）</option>
                     <option value={7200}>7200 秒（2 小时）</option>
+                  </select>
+                </div>
+                <div className="field">
+                  <label>单条消息渲染上限（实时消息与历史预览）</label>
+                  <select
+                    className="select"
+                    value={policy.renderMaxKb ?? 64}
+                    onChange={(e) =>
+                      handleUpdatePolicy({ ...policy, renderMaxKb: Number(e.target.value) })
+                    }
+                  >
+                    <option value={16}>16 KiB（约 5 千汉字）</option>
+                    <option value={64}>64 KiB（约 2 万汉字，默认）</option>
+                    <option value={128}>128 KiB（约 4 万汉字）</option>
+                    <option value={256}>256 KiB（约 8 万汉字）</option>
+                    <option value={512}>512 KiB（约 16 万汉字）</option>
+                    <option value={-1}>不截断</option>
                   </select>
                 </div>
 

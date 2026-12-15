@@ -39,12 +39,31 @@ func TestStoreWaitEventsAndRingCap(t *testing.T) {
 
 func TestStoreEventTruncationAndPersistenceFlush(t *testing.T) {
 	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "bridge-state.json"), []byte(`{"policy":{"softWarnMb":1536}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	s := NewStore(dir)
+	if got := s.RenderMaxBytes(); got != DefaultRenderMaxKB<<10 {
+		t.Fatalf("legacy policy render limit = %d", got)
+	}
+	if got := s.Policy().WaitMaxResultChars; got != DefaultWaitMaxResultChars {
+		t.Fatalf("legacy policy wait result limit = %d", got)
+	}
+	for _, tc := range []struct{ in, want int }{{4096, 2048}, {128, 128}, {0, 128}, {1, 16}} {
+		if got := s.SetPolicy(ResourcePolicy{RenderMaxKB: tc.in}).RenderMaxKB; got != tc.want {
+			t.Fatalf("RenderMaxKB(%d) = %d, want %d", tc.in, got, tc.want)
+		}
+	}
 
-	huge := strings.Repeat("中", eventTextLimit)
+	huge := strings.Repeat("中", 6000)
 	ev := s.AppendEvent(Event{Kind: EventDelta, Agent: AgentCodex, SessionKey: "codex:s1", Text: huge})
-	if len(ev.Text) > eventTextLimit || !utf8.ValidString(ev.Text) || !strings.HasSuffix(ev.Text, "[truncated]") {
+	if len(ev.Text) > 16<<10 || !utf8.ValidString(ev.Text) || !strings.HasSuffix(ev.Text, "[truncated]") {
 		t.Fatalf("unexpected truncated event: len=%d validUTF8=%v", len(ev.Text), utf8.ValidString(ev.Text))
+	}
+	s.SetPolicy(ResourcePolicy{RenderMaxKB: -2})
+	ev = s.AppendEvent(Event{Kind: EventMessage, Text: huge, Output: huge, Command: huge})
+	if ev.Text != huge || len(ev.Output) > toolOutputLimit || len(ev.Command) > toolOutputLimit {
+		t.Fatalf("unlimited message sizes: text=%d output=%d command=%d", len(ev.Text), len(ev.Output), len(ev.Command))
 	}
 
 	s.PutTask(&TaskRecord{ID: "t-persist", Status: TaskCompleted, Result: "saved", CreatedAt: time.Now()})
@@ -54,6 +73,9 @@ func TestStoreEventTruncationAndPersistenceFlush(t *testing.T) {
 
 	reloaded := NewStore(dir)
 	defer reloaded.Close()
+	if reloaded.Policy().RenderMaxKB != -1 || reloaded.RenderMaxBytes() != 0 {
+		t.Fatalf("expected persisted unlimited render policy, got %+v", reloaded.Policy())
+	}
 	got, ok := reloaded.GetTask("t-persist")
 	if !ok || got.Result != "saved" {
 		t.Fatalf("expected persisted task after flush, got %+v ok=%v", got, ok)
@@ -483,14 +505,19 @@ func TestWaitTimeoutPolicyPersistence(t *testing.T) {
 	if got := store.Policy().WaitTimeoutSec; got != DefaultWaitTimeoutSec {
 		t.Fatalf("default WaitTimeoutSec = %d, want %d", got, DefaultWaitTimeoutSec)
 	}
-	pol := store.SetPolicy(ResourcePolicy{SoftWarnMB: 2048, HardLimitMB: 0, WaitTimeoutSec: 3600})
+	for _, tc := range []struct{ in, want int }{{0, 12000}, {1, 2000}, {250000, 200000}, {-2, -1}, {0, -1}} {
+		if got := store.SetPolicy(ResourcePolicy{WaitMaxResultChars: tc.in}).WaitMaxResultChars; got != tc.want {
+			t.Fatalf("WaitMaxResultChars(%d) = %d, want %d", tc.in, got, tc.want)
+		}
+	}
+	pol := store.SetPolicy(ResourcePolicy{SoftWarnMB: 2048, WaitTimeoutSec: 3600, WaitMaxResultChars: 24000})
 	if pol.WaitTimeoutSec != 3600 {
 		t.Fatalf("updated WaitTimeoutSec = %d, want 3600", pol.WaitTimeoutSec)
 	}
-	// Updating memory policy with WaitTimeoutSec=0 preserves the configured timeout.
+	// Updating memory policy preserves both wait settings.
 	pol2 := store.SetPolicy(ResourcePolicy{SoftWarnMB: 1024, HardLimitMB: 2048})
-	if pol2.WaitTimeoutSec != 3600 {
-		t.Fatalf("preserved WaitTimeoutSec = %d, want 3600", pol2.WaitTimeoutSec)
+	if pol2.WaitTimeoutSec != 3600 || pol2.WaitMaxResultChars != 24000 {
+		t.Fatalf("wait settings changed: %+v", pol2)
 	}
 	if err := store.Close(); err != nil {
 		t.Fatalf("close store: %v", err)
@@ -498,8 +525,8 @@ func TestWaitTimeoutPolicyPersistence(t *testing.T) {
 
 	reloaded := NewStore(dir)
 	defer reloaded.Close()
-	if got := reloaded.Policy().WaitTimeoutSec; got != 3600 {
-		t.Fatalf("reloaded WaitTimeoutSec = %d, want 3600", got)
+	if got := reloaded.Policy(); got.WaitTimeoutSec != 3600 || got.WaitMaxResultChars != 24000 {
+		t.Fatalf("unexpected reloaded wait settings: %+v", got)
 	}
 }
 

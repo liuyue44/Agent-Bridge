@@ -22,7 +22,7 @@ import (
 	"github.com/antigravity/agent-bridge/internal/proclimit"
 )
 
-const bridgeClientVersion = "0.3.12"
+const bridgeClientVersion = "0.3.13"
 
 type syncBuffer struct {
 	mu  sync.Mutex

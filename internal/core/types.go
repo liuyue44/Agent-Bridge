@@ -39,15 +39,19 @@ func MakeSessionKey(agent AgentKind, sessionID string) SessionKey {
 }
 
 const (
-	DefaultWaitTimeoutSec  = 1800
-	DefaultSessionReuseSec = 1800
+	DefaultWaitTimeoutSec     = 1800
+	DefaultWaitMaxResultChars = 12000
+	DefaultSessionReuseSec    = 1800
+	DefaultRenderMaxKB        = 64
 )
 
 type ResourcePolicy struct {
-	SoftWarnMB     int `json:"softWarnMb"`               // UI highlight threshold per session process tree (default 1536)
-	HardLimitMB    int `json:"hardLimitMb"`              // optional per-session process-tree memory cap (0 = monitor & tree-kill only)
-	WaitTimeoutSec int `json:"waitTimeoutSec,omitempty"` // default agent-bridge wait timeout in seconds (default 1800)
-	ReuseWindowSec int `json:"reuseWindowSec,omitempty"` // auto-reuse window in seconds for idle same-cwd sessions (default 1800; -1 = disabled)
+	SoftWarnMB         int `json:"softWarnMb"`                   // UI highlight threshold per session process tree (default 1536)
+	HardLimitMB        int `json:"hardLimitMb"`                  // optional per-session process-tree memory cap (0 = monitor & tree-kill only)
+	WaitTimeoutSec     int `json:"waitTimeoutSec,omitempty"`     // default agent-bridge wait timeout in seconds (default 1800)
+	WaitMaxResultChars int `json:"waitMaxResultChars,omitempty"` // wait result limit in runes per task (-1 = unlimited)
+	ReuseWindowSec     int `json:"reuseWindowSec,omitempty"`     // auto-reuse window in seconds for idle same-cwd sessions (default 1800; -1 = disabled)
+	RenderMaxKB        int `json:"renderMaxKb,omitempty"`        // message text limit in KiB (-1 = unlimited)
 }
 
 type SubagentInfo struct {
@@ -222,7 +226,7 @@ type HistoryMessage struct {
 
 // HistoryLoader is an optional capability adapters implement to preview past transcripts.
 type HistoryLoader interface {
-	LoadHistory(ctx context.Context, sessionID string, limit int) ([]HistoryMessage, error)
+	LoadHistory(ctx context.Context, sessionID string, limit, maxTextBytes int) ([]HistoryMessage, error)
 }
 
 // MetricsProvider is an optional capability adapters implement to expose live per-session process memory.
