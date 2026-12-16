@@ -48,6 +48,7 @@ const (
 type ResourcePolicy struct {
 	SoftWarnMB         int `json:"softWarnMb"`                   // UI highlight threshold per session process tree (default 1536)
 	HardLimitMB        int `json:"hardLimitMb"`                  // optional per-session process-tree memory cap (0 = monitor & tree-kill only)
+	IdleTimeoutSec     int `json:"idleTimeoutSec,omitempty"`     // Codex stream silence warning (0 = disabled)
 	WaitTimeoutSec     int `json:"waitTimeoutSec,omitempty"`     // default agent-bridge wait timeout in seconds (default 1800)
 	WaitMaxResultChars int `json:"waitMaxResultChars,omitempty"` // wait result limit in runes per task (-1 = unlimited)
 	ReuseWindowSec     int `json:"reuseWindowSec,omitempty"`     // auto-reuse window in seconds for idle same-cwd sessions (default 1800; -1 = disabled)
@@ -88,6 +89,8 @@ type SessionInfo struct {
 	PluginOwned   bool           `json:"pluginOwned,omitempty"`
 	ActiveTask    string         `json:"activeTaskId,omitempty"`
 	LastActivity  string         `json:"lastActivity,omitempty"`
+	LastEventAt   time.Time      `json:"lastEventAt,omitempty,omitzero"`
+	LiveStatus    string         `json:"liveStatus,omitempty"`
 	StartedAt     *time.Time     `json:"startedAt,omitempty"`
 	MemoryMB      float64        `json:"memoryMb,omitempty"`
 	PeakMemoryMB  float64        `json:"peakMemoryMb,omitempty"`
@@ -131,6 +134,7 @@ type DispatchRequest struct {
 	OutputDir       string    `json:"outputDir,omitempty"`
 	OutputFile      string    `json:"outputFile,omitempty"`
 	Worktree        bool      `json:"worktree,omitempty"`
+	IdleTimeoutSec  int       `json:"-"` // from ResourcePolicy
 	MemoryLimitMB   int       `json:"memoryLimitMb,omitempty"` // per-session process-tree memory cap (Windows Job Object)
 }
 
@@ -153,9 +157,19 @@ type TaskRecord struct {
 	ReusedSession   bool        `json:"reusedSession,omitempty"`
 	AutoReused      bool        `json:"autoReused,omitempty"`
 	Error           string      `json:"error,omitempty"`
+	LastActivity    string      `json:"lastActivity,omitempty"`
+	LastEventAt     time.Time   `json:"lastEventAt,omitempty,omitzero"`
 	CreatedAt       time.Time   `json:"createdAt"`
 	UpdatedAt       time.Time   `json:"updatedAt"`
 	FinishedAt      *time.Time  `json:"finishedAt,omitempty"`
+}
+
+// IdleSeconds measures stream silence, not time since the last metadata change.
+func IdleSeconds(status TaskStatus, lastEventAt time.Time) int64 {
+	if status != TaskRunning || lastEventAt.IsZero() {
+		return 0
+	}
+	return max(0, int64(time.Since(lastEventAt)/time.Second))
 }
 
 type EventKind string

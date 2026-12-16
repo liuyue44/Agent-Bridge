@@ -5,6 +5,7 @@ export type TaskStatus = "queued" | "running" | "completed" | "failed" | "aborte
 export interface ResourcePolicy {
   softWarnMb: number;
   hardLimitMb: number;
+  idleTimeoutSec?: number;
   waitTimeoutSec?: number;
   waitMaxResultChars?: number;
   reuseWindowSec?: number;
@@ -38,6 +39,8 @@ export interface SessionInfo {
   pluginOwned?: boolean;
   activeTaskId?: string;
   lastActivity?: string;
+  lastEventAt?: string;
+  liveStatus?: string;
   startedAt?: string;
   memoryMb?: number;
   peakMemoryMb?: number;
@@ -60,6 +63,8 @@ export interface TaskRecord {
   sandbox?: string;
   cwd?: string;
   status: TaskStatus;
+  lastActivity?: string;
+  lastEventAt?: string;
   result?: string;
   generatedImages?: string[];
   reusedSession?: boolean;

@@ -26,6 +26,7 @@ type Adapter struct {
 	models   modelCache
 	rollouts rolloutCache
 	health   core.HealthCache
+	diag     appDiagnostics
 
 	mu     sync.Mutex
 	active map[string]*activeTurn      // sessionID -> active turn handle
@@ -43,6 +44,14 @@ func New() *Adapter {
 		active: make(map[string]*activeTurn),
 		guards: make(map[string]*proclimit.Guard),
 	}
+}
+
+func NewWithDiagnostics(dataDir string) *Adapter {
+	a := New()
+	if dataDir != "" {
+		a.diag.path = filepath.Join(dataDir, "codex-diagnostic.log")
+	}
+	return a
 }
 
 func (a *Adapter) Kind() core.AgentKind { return core.AgentCodex }

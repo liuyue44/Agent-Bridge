@@ -26,7 +26,7 @@ import (
 	"github.com/antigravity/agent-bridge/internal/updater"
 )
 
-const version = "0.3.13"
+const version = "0.3.14"
 
 func main() {
 	args := os.Args[1:]
@@ -100,7 +100,7 @@ func runServeMCP(args []string) (code int) {
 		hub.SetHotBridge(ipcSrv)
 	}
 
-	reg.Register(codex.New())
+	reg.Register(codex.NewWithDiagnostics(*dataDir))
 	reg.Register(pifamily.NewOMP(ipcSrv))
 	reg.Register(pifamily.NewPI(ipcSrv))
 	defer reg.CloseAll()
@@ -139,6 +139,9 @@ type waitTaskOutput struct {
 	Status          core.TaskStatus `json:"status"`
 	Prompt          string          `json:"prompt,omitempty"`
 	Result          string          `json:"result,omitempty"`
+	LastActivity    string          `json:"lastActivity,omitempty"`
+	LastEventAt     time.Time       `json:"lastEventAt,omitempty,omitzero"`
+	IdleSec         int64           `json:"idleSec,omitempty"`
 	ResultTruncated bool            `json:"resultTruncated,omitempty"`
 	GeneratedImages []string        `json:"generatedImages,omitempty"`
 	Error           string          `json:"error,omitempty"`
@@ -190,6 +193,9 @@ func formatWaitOutput(resp *ipc.WaitResponse, includePrompt bool, maxResultChars
 			SessionID:       t.SessionID,
 			Alias:           t.Alias,
 			Status:          t.Status,
+			LastActivity:    t.LastActivity,
+			LastEventAt:     t.LastEventAt,
+			IdleSec:         core.IdleSeconds(t.Status, t.LastEventAt),
 			Result:          res,
 			ResultTruncated: truncated,
 			GeneratedImages: t.GeneratedImages,

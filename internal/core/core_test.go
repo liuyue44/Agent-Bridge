@@ -499,6 +499,39 @@ func TestNormalizeRequestPathsExpandsTilde(t *testing.T) {
 	}
 }
 
+func TestStreamActivityAndWaitSnapshot(t *testing.T) {
+	s := NewStore("")
+	start := time.Now().UTC().Add(-time.Minute)
+	s.PutTask(&TaskRecord{ID: "t", SessionKey: "codex:s", Status: TaskRunning, CreatedAt: start})
+	s.UpsertSession(SessionInfo{Key: "codex:s", ActiveTask: "t", Status: TaskRunning, UpdatedAt: start})
+	ev := Event{TaskID: "t", SessionKey: "codex:s", Kind: EventDelta}
+	for i := 1; i <= 2; i++ {
+		ev.Timestamp = start.Add(time.Duration(i) * time.Second)
+		s.appendEvent(ev, "writing")
+		info, _ := s.GetSession(ev.SessionKey)
+		if !info.UpdatedAt.Equal(ev.Timestamp) || !info.LastEventAt.Equal(ev.Timestamp) {
+			t.Fatalf("stale session: %+v", info)
+		}
+	}
+	last := ev.Timestamp
+	ev.Kind, ev.Timestamp, ev.Meta = EventStatus, time.Now().UTC(), map[string]any{"idleSec": 58}
+	s.appendEvent(ev, "idle")
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	task := s.WaitTasks(ctx, []string{"t"}, "all")[0]
+	if task.LastActivity != "idle" || !task.LastEventAt.Equal(last) {
+		t.Fatalf("watchdog masked idle time: %+v", task)
+	}
+	s.UpsertSession(SessionInfo{Key: ev.SessionKey, Alias: "renamed"})
+	if info, _ := s.GetSession(ev.SessionKey); info.LiveStatus != "idle" {
+		t.Fatal("metadata update cleared status")
+	}
+	s.appendEvent(Event{TaskID: "t", SessionKey: ev.SessionKey, Kind: EventToolOutput}, "tool")
+	if info, _ := s.GetSession(ev.SessionKey); info.LiveStatus != "" {
+		t.Fatal("progress did not clear status")
+	}
+}
+
 func TestWaitTimeoutPolicyPersistence(t *testing.T) {
 	dir := t.TempDir()
 	store := NewStore(dir)
@@ -515,7 +548,7 @@ func TestWaitTimeoutPolicyPersistence(t *testing.T) {
 		t.Fatalf("updated WaitTimeoutSec = %d, want 3600", pol.WaitTimeoutSec)
 	}
 	// Updating memory policy preserves both wait settings.
-	pol2 := store.SetPolicy(ResourcePolicy{SoftWarnMB: 1024, HardLimitMB: 2048})
+	pol2 := store.SetPolicy(ResourcePolicy{SoftWarnMB: 1024, HardLimitMB: 2048, IdleTimeoutSec: 120})
 	if pol2.WaitTimeoutSec != 3600 || pol2.WaitMaxResultChars != 24000 {
 		t.Fatalf("wait settings changed: %+v", pol2)
 	}
@@ -525,7 +558,7 @@ func TestWaitTimeoutPolicyPersistence(t *testing.T) {
 
 	reloaded := NewStore(dir)
 	defer reloaded.Close()
-	if got := reloaded.Policy(); got.WaitTimeoutSec != 3600 || got.WaitMaxResultChars != 24000 {
+	if got := reloaded.Policy(); got.WaitTimeoutSec != 3600 || got.WaitMaxResultChars != 24000 || got.IdleTimeoutSec != 120 {
 		t.Fatalf("unexpected reloaded wait settings: %+v", got)
 	}
 }

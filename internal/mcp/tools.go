@@ -38,6 +38,9 @@ type modelSessionSummary struct {
 	Cwd          string              `json:"cwd,omitempty"`
 	Model        string              `json:"model,omitempty"`
 	Source       string              `json:"source,omitempty"`
+	LastActivity string              `json:"lastActivity,omitempty"`
+	LastEventAt  time.Time           `json:"lastEventAt,omitempty,omitzero"`
+	IdleSec      int64               `json:"idleSec,omitempty"`
 	ActiveTaskID string              `json:"activeTaskId,omitempty"`
 	Subagents    []core.SubagentInfo `json:"subagents,omitempty"`
 	UpdatedAt    time.Time           `json:"updatedAt"`
@@ -56,6 +59,9 @@ type modelTaskView struct {
 	Sandbox         string           `json:"sandbox,omitempty"`
 	Status          core.TaskStatus  `json:"status"`
 	Result          string           `json:"result,omitempty"`
+	LastActivity    string           `json:"lastActivity,omitempty"`
+	LastEventAt     time.Time        `json:"lastEventAt,omitempty,omitzero"`
+	IdleSec         int64            `json:"idleSec,omitempty"`
 	ResultTruncated bool             `json:"resultTruncated,omitempty"`
 	GeneratedImages []string         `json:"generatedImages,omitempty"`
 	Error           string           `json:"error,omitempty"`
@@ -85,6 +91,9 @@ func toModelSessions(list []core.SessionInfo) []modelSessionSummary {
 			Cwd:          s.Cwd,
 			Model:        s.Model,
 			Source:       s.Source,
+			LastActivity: s.LastActivity,
+			LastEventAt:  s.LastEventAt,
+			IdleSec:      core.IdleSeconds(s.Status, s.LastEventAt),
 			ActiveTaskID: s.ActiveTask,
 			Subagents:    s.Subagents,
 			UpdatedAt:    s.UpdatedAt,
@@ -110,6 +119,9 @@ func toModelTask(t *core.TaskRecord, includePrompt bool, previewResult bool) mod
 		Reasoning:       t.Reasoning,
 		Sandbox:         t.Sandbox,
 		Status:          t.Status,
+		LastActivity:    t.LastActivity,
+		LastEventAt:     t.LastEventAt,
+		IdleSec:         core.IdleSeconds(t.Status, t.LastEventAt),
 		Result:          res,
 		ResultTruncated: truncated,
 		GeneratedImages: t.GeneratedImages,
@@ -716,6 +728,7 @@ func RegisterBridgeTools(s *Server, hub *core.Hub, upd *updater.Manager) {
 				Reasoning   string            `json:"reasoning"`
 				core.ResourcePolicy
 			}
+			in.ResourcePolicy = hub.Store.Policy()
 			if err := json.Unmarshal(raw, &in); err != nil {
 				return nil, err
 			}

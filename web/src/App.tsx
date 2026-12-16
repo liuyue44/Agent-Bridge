@@ -571,8 +571,8 @@ const MessageBlock = React.memo(function MessageBlock({
 const TIMELINE_PAGE_SIZE = 60;
 
 function ChatTimeline({
-  session, blocks, loading, showStatus, ...actions
-}: TimelineActions & { session: SessionInfo; blocks: StreamBlock[]; loading: boolean; showStatus: boolean }) {
+  session, blocks, loading, ...actions
+}: TimelineActions & { session: SessionInfo; blocks: StreamBlock[]; loading: boolean }) {
   const [visibleCount, setVisibleCount] = useState(TIMELINE_PAGE_SIZE);
   const timelineRef = useRef<HTMLDivElement>(null);
   const stickBottomRef = useRef(true);
@@ -639,10 +639,10 @@ function ChatTimeline({
               {...actions}
             />
           ))}
-          {isRunning && (!hasLiveTrace || showStatus) && (
+          {isRunning && (!hasLiveTrace || session.liveStatus) && (
             <div className="live-activity-bar">
               <span className="dot running" />
-              <span>{session.lastActivity || "正在思考并执行中…"}</span>
+              <span>{session.liveStatus || session.lastActivity || "正在思考并执行中…"}</span>
             </div>
           )}
         </>
@@ -662,6 +662,7 @@ export function AppView() {
   const [policy, setPolicy] = useState<ResourcePolicy>({
     softWarnMb: 1536,
     hardLimitMb: 0,
+    idleTimeoutSec: 0,
     waitTimeoutSec: 1800,
     waitMaxResultChars: 12000,
     reuseWindowSec: 1800,
@@ -958,7 +959,7 @@ export function AppView() {
   }, []);
 
   useEffect(() => {
-    const app = new App({ name: "Antigravity Agent Bridge", version: "0.3.13" }, {});
+    const app = new App({ name: "Antigravity Agent Bridge", version: "0.3.14" }, {});
     appRef.current = app;
     receivedSnapshotRef.current = false;
     let alive = true;
@@ -1560,6 +1561,7 @@ export function AppView() {
         action: "set_policy",
         softWarnMb: next.softWarnMb,
         hardLimitMb: next.hardLimitMb,
+        idleTimeoutSec: next.idleTimeoutSec ?? 0,
         waitTimeoutSec: next.waitTimeoutSec || 1800,
         waitMaxResultChars: next.waitMaxResultChars ?? 12000,
         reuseWindowSec: next.reuseWindowSec ?? 1800,
@@ -2059,7 +2061,6 @@ export function AppView() {
                 key={activeSession.key}
                 session={activeSession}
                 blocks={blocks}
-                showStatus={events?.at(-1)?.kind === "status"}
                 loading={loadingHistoryKey === activeSession.key}
                 onOpenLink={handleOpenLink}
                 copyText={copyText}
@@ -2300,7 +2301,7 @@ export function AppView() {
                               : "completed"
                         }`}
                       />
-                      <strong>v{updateInfo?.currentVersion || "0.3.13"}</strong>
+                      <strong>v{updateInfo?.currentVersion || "0.3.14"}</strong>
                       {updateInfo?.restartRequired && updateInfo.appliedVersion ? (
                         <span className="mono-metric" style={{ color: "var(--ok, #34d399)" }}>
                           已安装 v{updateInfo.appliedVersion}（请开关插件重载）
@@ -2407,6 +2408,22 @@ export function AppView() {
                       <option value={4096}>4096 MB</option>
                     </select>
                   </div>
+                </div>
+                <div className="field">
+                  <label>Codex 主线程静默提醒（仅提示，不中止任务）</label>
+                  <select
+                    className="select"
+                    value={policy.idleTimeoutSec ?? 0}
+                    onChange={(e) =>
+                      handleUpdatePolicy({ ...policy, idleTimeoutSec: Number(e.target.value) })
+                    }
+                  >
+                    <option value={0}>关闭（默认）</option>
+                    <option value={60}>1 分钟</option>
+                    <option value={120}>2 分钟</option>
+                    <option value={300}>5 分钟</option>
+                    <option value={600}>10 分钟</option>
+                  </select>
                 </div>
                 <div className="field">
                   <label>wait 默认等待超时（派发时自动附带 --timeout 并同步通知主控）</label>

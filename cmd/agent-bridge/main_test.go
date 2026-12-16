@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	"github.com/antigravity/agent-bridge/internal/core"
@@ -18,6 +19,16 @@ func TestWaitTimeoutAfterTaskID(t *testing.T) {
 	ids := parseWaitArgs(fs, []string{"--mode", "any", "t1", "t2", "--timeout", "600"})
 	if *timeout != 600 || *mode != "any" || !slices.Equal(ids, []string{"t1", "t2"}) {
 		t.Fatalf("timeout=%d mode=%q ids=%v", *timeout, *mode, ids)
+	}
+}
+
+func TestWaitTimeoutActivity(t *testing.T) {
+	at := time.Now().Add(-time.Minute)
+	out := formatWaitOutput(&ipc.WaitResponse{TimedOut: true, Tasks: []*core.TaskRecord{{
+		Status: core.TaskRunning, LastActivity: "retry", LastEventAt: at,
+	}}}, false, 200)
+	if got := out.Tasks[0]; !out.TimedOut || got.LastActivity != "retry" || !got.LastEventAt.Equal(at) || got.IdleSec < 60 {
+		t.Fatalf("missing timeout activity: %+v", out)
 	}
 }
 

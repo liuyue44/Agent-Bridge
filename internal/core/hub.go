@@ -62,8 +62,10 @@ func (h *Hub) DispatchAsync(req DispatchRequest) (*TaskRecord, error) {
 	if req.TaskID == "" {
 		req.TaskID = newTaskID()
 	}
+	policy := h.Store.Policy()
+	req.IdleTimeoutSec = policy.IdleTimeoutSec
 	if req.MemoryLimitMB == 0 {
-		req.MemoryLimitMB = h.Store.Policy().HardLimitMB
+		req.MemoryLimitMB = policy.HardLimitMB
 	}
 
 	now := time.Now().UTC()
@@ -148,15 +150,16 @@ func (h *Hub) DispatchAsync(req DispatchRequest) (*TaskRecord, error) {
 	}
 	h.tasks.Add(1)
 	h.cancelTasks[task.ID] = cancel
+	task.LastActivity = "已启动"
+	if req.ReusedSession {
+		task.LastActivity = "续接对话…"
+	}
+	task.LastEventAt = now
 	h.Store.PutTask(task)
 
 	title := matchedTitle
 	if title == "" {
 		title = trimTitle(req.Prompt)
-	}
-	activity := "已启动"
-	if req.ReusedSession {
-		activity = "续接对话…"
 	}
 	startedAt := now
 	h.Store.UpsertSession(SessionInfo{
@@ -172,7 +175,8 @@ func (h *Hub) DispatchAsync(req DispatchRequest) (*TaskRecord, error) {
 		Thinking:      req.ReasoningEffort,
 		Sandbox:       req.Sandbox,
 		ActiveTask:    task.ID,
-		LastActivity:  activity,
+		LastActivity:  task.LastActivity,
+		LastEventAt:   now,
 		StartedAt:     &startedAt,
 		MemoryLimitMB: req.MemoryLimitMB,
 		UpdatedAt:     now,
@@ -230,8 +234,6 @@ func (h *Hub) runTask(ctx context.Context, cancel context.CancelFunc, ad Adapter
 		ev.TaskID = task.ID
 		fallbackNew, _ := ev.Meta["fallbackNew"].(bool)
 		if migrate(ev.SessionID, fallbackNew) {
-			task.UpdatedAt = time.Now().UTC()
-			h.Store.PutTask(&task)
 			src := ""
 			if req.Agent == AgentCodex && !req.Worktree {
 				src = "vscode"
@@ -249,6 +251,7 @@ func (h *Hub) runTask(ctx context.Context, cancel context.CancelFunc, ad Adapter
 				Thinking:   req.ReasoningEffort,
 				Sandbox:    req.Sandbox,
 				ActiveTask: task.ID,
+				StartedAt:  &task.CreatedAt,
 			})
 		}
 		for _, img := range ev.Images {
@@ -268,6 +271,8 @@ func (h *Hub) runTask(ctx context.Context, cancel context.CancelFunc, ad Adapter
 			activity = ev.Text
 		case EventToolStart:
 			activity = formatToolActivity(ev.ToolAction, ev.ToolName, false)
+		case EventToolOutput:
+			activity = "正在接收工具输出…"
 		case EventToolEnd:
 			activity = formatToolActivity(ev.ToolAction, ev.ToolName, true)
 		case EventThinking:
@@ -282,13 +287,7 @@ func (h *Hub) runTask(ctx context.Context, cancel context.CancelFunc, ad Adapter
 				activity = "已输出阶段回复"
 			}
 		}
-		if activity != "" {
-			if cur, ok := h.Store.GetSession(currentKey); ok && cur.LastActivity != activity {
-				cur.LastActivity = activity
-				h.Store.UpsertSession(cur)
-			}
-		}
-		h.Store.AppendEvent(ev)
+		h.Store.appendEvent(ev, activity)
 	}
 
 	finalSessID, finalText, err := ad.Dispatch(ctx, req, emit)
@@ -322,15 +321,17 @@ func (h *Hub) runTask(ctx context.Context, cancel context.CancelFunc, ad Adapter
 		task.Result = finalText
 	}
 
-	h.Store.PutTask(&task)
 	doneLabel := "已完成"
 	if task.Status == TaskFailed {
 		doneLabel = "执行失败"
 	} else if task.Status == TaskAborted {
 		doneLabel = "已中止"
 	}
+	task.LastActivity, task.LastEventAt = doneLabel, now
+	h.Store.PutTask(&task)
 	h.Store.UpsertSession(SessionInfo{
 		Key:          currentKey,
+		LastEventAt:  now,
 		Agent:        req.Agent,
 		SessionID:    currentSessID,
 		Mode:         mode,

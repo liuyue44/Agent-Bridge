@@ -106,11 +106,15 @@ func TestReadSessionHistoryToolsAndTailBuffer(t *testing.T) {
 		t.Fatalf("unexpected pi tool history: %+v", msgs[0])
 	}
 
-	tb := newTailBuffer(8)
+	tb := core.NewTailBuffer(8)
 	_, _ = tb.Write([]byte("abcdef"))
 	_, _ = tb.Write([]byte("123456"))
 	if got := tb.String(); got != "ef123456" {
 		t.Fatalf("tailBuffer expected ef123456, got %q", got)
+	}
+	_, _ = tb.Write([]byte(strings.Repeat("x", 8192) + "last"))
+	if got := tb.String(); got != "xxxxlast" {
+		t.Fatalf("oversized stderr write: %q", got)
 	}
 }
 

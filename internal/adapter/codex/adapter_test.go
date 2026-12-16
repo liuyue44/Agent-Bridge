@@ -387,6 +387,28 @@ func TestModelCacheUsesShortCooldownWhenRPCFails(t *testing.T) {
 	}
 }
 
+func TestAppDiagnosticsRotation(t *testing.T) {
+	dir := t.TempDir()
+	a := NewWithDiagnostics(dir)
+	path := filepath.Join(dir, "codex-diagnostic.log")
+	if err := os.WriteFile(path, make([]byte, diagnosticLimit), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a.diag.finish("tsk_0123456789ab", context.Canceled, "HTTP 503 Retry-After: 300\n"+strings.Repeat("x", 600))
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	line := string(data)
+	if !strings.Contains(line, "task=tsk_0123456789ab") || !strings.Contains(line, "abort") ||
+		!strings.Contains(line, "503") || len(line) > 500 {
+		t.Fatalf("unexpected diagnostic line: %s", line)
+	}
+	if info, err := os.Stat(path + ".1"); err != nil || info.Size() != diagnosticLimit {
+		t.Fatalf("missing rotation: %v", err)
+	}
+}
+
 func TestAppServerRetryStatus(t *testing.T) {
 	var events []core.Event
 	emit := func(ev core.Event) { events = append(events, ev) }
@@ -397,8 +419,59 @@ func TestAppServerRetryStatus(t *testing.T) {
 			t.Fatalf("retry ended the turn: %v", st.streamErr)
 		}
 	}
-	if len(events) != 1 || events[0].Kind != core.EventStatus || events[0].SessionID != "s1" || !strings.Contains(events[0].Text, "503") {
-		t.Fatalf("expected one retry status, got %+v", events)
+	if len(events) != 2 || st.retryCount != 2 || !strings.Contains(events[1].Text, "第 2 次") || events[0].Kind != core.EventStatus || events[0].SessionID != "s1" || !strings.Contains(events[0].Text, "503") {
+		t.Fatalf("expected numbered retry statuses, got %+v", events)
+	}
+	handleAppServerNotification("item/agentMessage/delta", []byte(`{"threadId":"s1","turnId":"t1","delta":"ok"}`), "s1", "t1", emit, st)
+	if st.retryCount != 0 {
+		t.Fatalf("expected retry count reset after item progress, got %d", st.retryCount)
+	}
+}
+
+func TestAppServerTurnIsolation(t *testing.T) {
+	st := newAppStreamState()
+	emit := func(ev core.Event) { t.Fatalf("unexpected event: %+v", ev) }
+	st.pendingOutItemID = "cmd"
+	st.pendingOutBuf.WriteString("pending")
+	before := st.lastFrame
+	for _, tc := range []struct{ method, params string }{
+		{"item/agentMessage/delta", `{"threadId":"child","delta":"leak"}`},
+		{"item/agentMessage/delta", `{"threadId":"s","turnId":"old","delta":"leak"}`},
+		{"item/completed", `{"threadId":"child","item":{"type":"agentMessage","text":"leak"}}`},
+		{"error", `{"threadId":"child","error":{"message":"fatal"}}`},
+		{"error", `{"threadId":"child","willRetry":true,"error":{"message":"retry"}}`},
+		{"turn/completed", `{"threadId":"child","turn":{"id":"t","status":"completed"}}`},
+		{"turn/completed", `{"threadId":"s","turn":{"id":"old","status":"completed"}}`},
+		{"turn/completed", `{"turn":`},
+		{"turn/completed", `{}`},
+		{"turn/completed", `{"turn":{"status":"completed"}}`},
+		{"turn/completed", `{"turn":{"id":"t","status":"inProgress"}}`},
+	} {
+		if handleAppServerNotification(tc.method, []byte(tc.params), "s", "t", emit, st) {
+			t.Fatalf("unexpected completion: %s", tc.params)
+		}
+	}
+	if st.streamErr != nil || st.lastMsg != "" || st.deltaBuf.Len() != 0 || st.retryCount != 0 || st.lastFrame != before || !st.hasPendingOutput() {
+		t.Fatal("unrelated notification changed stream state")
+	}
+	if !handleAppServerNotification("turn/completed", []byte(`{"threadId":"s","turn":{"id":"t","status":"failed","error":{"message":"failure"}}}`), "s", "t", nil, st) || st.streamErr == nil {
+		t.Fatal("target failure not recognized")
+	}
+}
+
+func TestAppServerIdleWarning(t *testing.T) {
+	st := newAppStreamState()
+	start := st.lastFrame
+	if st.idleWarning(start.Add(time.Hour), 0) != 0 || st.idleWarning(start.Add(59*time.Second), time.Minute) != 0 {
+		t.Fatal("disabled or early warning")
+	}
+	if st.idleWarning(start.Add(time.Minute), time.Minute) != 60 || st.idleWarning(start.Add(61*time.Second), time.Minute) != 0 ||
+		st.idleWarning(start.Add(2*time.Minute), time.Minute) != 120 {
+		t.Fatal("warning cadence or duration incorrect")
+	}
+	handleAppServerNotification("item/agentMessage/delta", []byte(`{"threadId":"s","turnId":"t","delta":"ok"}`), "s", "t", nil, st)
+	if st.deltaBuf.String() != "ok" || !st.lastWarning.IsZero() || st.idleWarning(st.lastFrame.Add(time.Minute), time.Minute) != 60 {
+		t.Fatal("target progress did not rearm watchdog")
 	}
 }
 

@@ -108,6 +108,10 @@ func truncateUTF8Bytes(s string, maxBytes int) string {
 }
 
 func (s *Store) AppendEvent(ev Event) Event {
+	return s.appendEvent(ev, "")
+}
+
+func (s *Store) appendEvent(ev Event, activity string) Event {
 	ev.Output = truncateUTF8Bytes(ev.Output, toolOutputLimit)
 	ev.Command = truncateUTF8Bytes(ev.Command, toolOutputLimit)
 	s.mu.Lock()
@@ -117,6 +121,9 @@ func (s *Store) AppendEvent(ev Event) Event {
 	ev.Seq = s.nextSeq
 	if ev.Timestamp.IsZero() {
 		ev.Timestamp = time.Now().UTC()
+	}
+	if activity != "" || ev.Kind == EventSessionUpdate {
+		s.recordActivityLocked(ev, activity)
 	}
 	if s.events == nil {
 		s.events = make([]Event, 0, defaultRingLimit)
@@ -135,6 +142,38 @@ func (s *Store) AppendEvent(ev Event) Event {
 	}
 	s.broadcastLocked()
 	return ev
+}
+
+// The event already wakes subscribers. Repeated deltas advance timestamps
+// without requesting another full board snapshot for every token.
+func (s *Store) recordActivityLocked(ev Event, activity string) {
+	task := s.tasks[ev.TaskID]
+	if task == nil || task.Status != TaskRunning {
+		return
+	}
+	task.UpdatedAt = ev.Timestamp
+	if ev.Meta["idleSec"] == nil {
+		task.LastEventAt = ev.Timestamp
+	}
+	if activity != "" {
+		task.LastActivity = activity
+	}
+	sess := s.sessions[ev.SessionKey]
+	if sess == nil || sess.ActiveTask != ev.TaskID {
+		return
+	}
+	sess.UpdatedAt, sess.LastEventAt = task.UpdatedAt, task.LastEventAt
+	if activity == "" {
+		return
+	}
+	status := ""
+	if ev.Kind == EventStatus {
+		status = activity
+	}
+	if sess.LastActivity != activity || sess.LiveStatus != status {
+		sess.LastActivity, sess.LiveStatus = activity, status
+		s.stateVersion++
+	}
 }
 
 func (s *Store) Policy() ResourcePolicy {
@@ -167,6 +206,7 @@ func (s *Store) SetPolicy(p ResourcePolicy) ResourcePolicy {
 	if p.HardLimitMB < 0 {
 		p.HardLimitMB = 0
 	}
+	p.IdleTimeoutSec = min(max(p.IdleTimeoutSec, 0), 86400)
 	if p.WaitTimeoutSec <= 0 {
 		if s.policy.WaitTimeoutSec > 0 {
 			p.WaitTimeoutSec = s.policy.WaitTimeoutSec
@@ -415,6 +455,8 @@ func (s *Store) MigrateSession(oldKey, newKey SessionKey) {
 			if dst.ActiveTask == "" {
 				dst.ActiveTask = oldSess.ActiveTask
 				dst.Status = oldSess.Status
+				dst.LastActivity, dst.LastEventAt = oldSess.LastActivity, oldSess.LastEventAt
+				dst.LiveStatus = oldSess.LiveStatus
 			}
 			if dst.StartedAt == nil {
 				dst.StartedAt = oldSess.StartedAt
@@ -513,6 +555,12 @@ func (s *Store) upsertSession(info SessionInfo, discovered bool) SessionInfo {
 		if info.Originator == "" {
 			info.Originator = existing.Originator
 		}
+		if info.ActiveTask == existing.ActiveTask {
+			if info.LastEventAt.IsZero() {
+				info.LastEventAt = existing.LastEventAt
+			}
+			info.LiveStatus = existing.LiveStatus
+		}
 		if info.LastActivity == "" {
 			info.LastActivity = existing.LastActivity
 		}
@@ -541,6 +589,10 @@ func (s *Store) upsertSession(info SessionInfo, discovered bool) SessionInfo {
 		for _, task := range s.tasks {
 			if task.SessionKey == info.Key && !isTerminal(task.Status) {
 				info.Status, info.ActiveTask = task.Status, task.ID
+				info.LastActivity, info.LastEventAt = task.LastActivity, task.LastEventAt
+				if existing != nil && existing.ActiveTask == task.ID {
+					info.LiveStatus = existing.LiveStatus
+				}
 				break
 			}
 		}
@@ -566,6 +618,7 @@ func sessionsEqual(a, b SessionInfo) bool {
 		a.Status != b.Status || a.Cwd != b.Cwd || a.Model != b.Model ||
 		a.Thinking != b.Thinking || a.Sandbox != b.Sandbox || a.SessionFile != b.SessionFile || a.Source != b.Source ||
 		a.Originator != b.Originator || a.PluginOwned != b.PluginOwned ||
+		!a.LastEventAt.Equal(b.LastEventAt) || a.LiveStatus != b.LiveStatus ||
 		a.ActiveTask != b.ActiveTask || a.LastActivity != b.LastActivity ||
 		a.MemoryMB != b.MemoryMB || a.PeakMemoryMB != b.PeakMemoryMB ||
 		a.MemoryLimitMB != b.MemoryLimitMB || a.ActiveProcs != b.ActiveProcs ||
@@ -705,6 +758,7 @@ func (s *Store) RebindFallbackTask(oldKey, newKey SessionKey, taskID string) {
 		oldSess.ActiveTask = ""
 		oldSess.Status = TaskCompleted
 		oldSess.LastActivity = "已完成"
+		oldSess.LiveStatus = ""
 	}
 	if t := s.tasks[taskID]; t != nil {
 		cp := cloneTaskRecord(t)
@@ -745,14 +799,15 @@ func (s *Store) RebindFallbackTask(oldKey, newKey SessionKey, taskID string) {
 	}
 	if _, exists := s.sessions[newKey]; !exists {
 		s.sessions[newKey] = &SessionInfo{
-			Key:         newKey,
-			Agent:       AgentKind(agentStr),
-			SessionID:   id,
-			Mode:        ModeManaged,
-			Status:      TaskRunning,
-			ActiveTask:  taskID,
-			PluginOwned: true,
-			UpdatedAt:   time.Now().UTC(),
+			Key:          newKey,
+			Agent:        AgentKind(agentStr),
+			SessionID:    id,
+			Mode:         ModeManaged,
+			Status:       TaskRunning,
+			ActiveTask:   taskID,
+			LastActivity: "已启动",
+			PluginOwned:  true,
+			UpdatedAt:    time.Now().UTC(),
 		}
 	}
 	s.stateChangedLocked()
@@ -979,6 +1034,7 @@ func (s *Store) load() {
 		if pol.HardLimitMB < 0 {
 			pol.HardLimitMB = 0
 		}
+		pol.IdleTimeoutSec = min(max(pol.IdleTimeoutSec, 0), 86400)
 		if pol.WaitTimeoutSec <= 0 {
 			pol.WaitTimeoutSec = DefaultWaitTimeoutSec
 		} else {
@@ -999,6 +1055,7 @@ func (s *Store) load() {
 	for _, t := range st.Tasks {
 		if t.Status == TaskRunning || t.Status == TaskQueued {
 			t.Status = TaskAborted
+			t.LastActivity = "已中止"
 			t.Error = "interrupted by server restart"
 		}
 		s.putTaskLocked(t)

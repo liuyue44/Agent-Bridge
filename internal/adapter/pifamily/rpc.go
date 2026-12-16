@@ -47,7 +47,7 @@ type rpcSession struct {
 	cmd         *exec.Cmd
 	stdin       io.WriteCloser
 	stdout      io.ReadCloser
-	stderr      *tailBuffer
+	stderr      *core.TailBuffer
 	guard       *proclimit.Guard
 	usesSettled bool
 
@@ -64,41 +64,6 @@ type rpcSession struct {
 	respWait  map[string]chan rpcResponse
 	turn      *activeTurn
 	doneCh    chan struct{}
-}
-
-type tailBuffer struct {
-	mu  sync.Mutex
-	max int
-	buf []byte
-}
-
-func newTailBuffer(max int) *tailBuffer {
-	return &tailBuffer{max: max}
-}
-
-func (b *tailBuffer) Write(p []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if len(p) >= b.max {
-		b.buf = append(b.buf[:0], p[len(p)-b.max:]...)
-		return len(p), nil
-	}
-	if len(b.buf)+len(p) > b.max {
-		drop := len(b.buf) + len(p) - b.max
-		copy(b.buf, b.buf[drop:])
-		b.buf = b.buf[:len(b.buf)-drop]
-	}
-	b.buf = append(b.buf, p...)
-	return len(p), nil
-}
-
-func (b *tailBuffer) String() string {
-	if b == nil {
-		return ""
-	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return strings.TrimSpace(core.StripANSI(string(b.buf)))
 }
 
 type rpcResponse struct {
@@ -140,7 +105,7 @@ func startRPCSession(ctx context.Context, bin string, args []string, cwd, knownS
 		_ = stdin.Close()
 		return nil, err
 	}
-	stderrBuf := newTailBuffer(4 << 10)
+	stderrBuf := core.NewTailBuffer(4 << 10)
 	cmd.Stderr = stderrBuf
 	if err := cmd.Start(); err != nil {
 		_ = stdin.Close()
@@ -732,7 +697,7 @@ func (s *rpcSession) call(ctx context.Context, payload map[string]any) (rpcRespo
 		delete(s.respWait, id)
 		s.mu.Unlock()
 		// Wait briefly for readLoop (which closes doneCh after cmd.Wait()) so any
-		// stderr flushed by an exiting child is captured in tailBuffer.
+		// stderr flushed by an exiting child is captured in TailBuffer.
 		select {
 		case <-s.doneCh:
 		case <-time.After(150 * time.Millisecond):

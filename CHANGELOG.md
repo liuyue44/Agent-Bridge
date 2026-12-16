@@ -2,6 +2,25 @@
 
 本文件记录 **Antigravity Agent Bridge** 各版本的主要功能更新与问题修复。
 
+## v0.3.14 (2026-12-16)
+
+### 问题修复与可观测性增强（回应 Issue #1）
+- **暴露实时活跃度与流空闲时长，修复流式更新下 `UpdatedAt` 停滞**：
+  - 流式事件（含连续 `delta` 与工具输出）同步推进任务及会话的 `UpdatedAt` 与 `LastEventAt`（仅当活动文案或状态变化时递增看板快照版本，避免每个 token 触发全量重绘；静默告警自身不重置真实空闲时间）；
+  - `agent_list_sessions`、`agent_get_task` 与 `agent-bridge wait`（尤其在 `timedOut: true` 时）向后兼容地新增 `lastActivity`、`lastEventAt`、`idleSec` 字段，同时保持会话摘要载荷紧凑、不引入 UI 专用冗余字段。
+- **新增 Codex 握手/建连 RPC 超时与可配置主线程静默提醒**：
+  - 为 `codex app-server` 的 `initialize`、`thread/start`、`thread/resume`、`thread/unarchive`、`turn/start` 等请求增加 60 秒单次超时，并区分内部清理与外部用户中止避免错误覆盖取消原因；
+  - `ResourcePolicy` 新增 `idleTimeoutSec`（默认 `0` 关闭，设置弹窗支持 `1` / `2` / `5` / `10` 分钟，仅周期提醒并写入诊断日志，不强行中止长任务）。
+- **加固 `app-server` 子线程通知隔离、畸形完成帧防护与看板重试提示**：
+  - 按 `threadId` 与 `turnId` 过滤子代理及非目标回合的 `item/*`、`error`、`turn/completed` 通知，避免同 stdio 通道子代理事件污染主线程正文与错误状态；
+  - 忽略畸形、缺少匹配 `turn.id` 或 `inProgress` 状态的 `turn/completed` 帧；进程在回合未完成前提前退出时保留已收正文并返回错误；
+  - 重复 `willRetry: true` 通知按次递增展示（`正在重试 · 第 N 次 · ...`），主线程恢复 `item/*` 输出时归零；看板改用独立 `liveStatus` 状态保留重试/静默提示条，不再因插入非 `status` 事件而提前消失。
+- **统一有界 `stderr` 环形缓冲并新增轻量轮转诊断日志**：
+  - 抽取共享 4 KiB `core.TailBuffer` 供 Codex `app-server` 与 Pi/OMP 复用，消除无界 `stderr` 内存增长；
+  - 新增 `${PLUGIN_DATA}/codex-diagnostic.log`（512 KiB 上限 + 单份 `.1` 轮转），记录任务起止、RPC 错误码/超时、重试次数、静默秒数、中止原因及单行截断 `stderr` 尾部摘要，不记录用户 prompt 与回复正文。
+
+---
+
 ## v0.3.13 (2026-12-15)
 
 ### 新增与体验优化

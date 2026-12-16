@@ -22,24 +22,7 @@ import (
 	"github.com/antigravity/agent-bridge/internal/proclimit"
 )
 
-const bridgeClientVersion = "0.3.13"
-
-type syncBuffer struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
-}
-
-func (b *syncBuffer) Write(p []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.Write(p)
-}
-
-func (b *syncBuffer) String() string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.String()
-}
+const bridgeClientVersion = "0.3.14"
 
 type appRPCMsg struct {
 	JSONRPC string          `json:"jsonrpc,omitempty"`
@@ -56,7 +39,16 @@ type appRPCMsg struct {
 // dispatchManagedAppServer runs a Codex turn through the official `codex app-server` JSON-RPC protocol.
 // Threads created this way natively receive source="vscode" (so they appear immediately in Codex Desktop)
 // and emit true streaming deltas plus structured imageGeneration saved paths.
-func (a *Adapter) dispatchManagedAppServer(ctx context.Context, bin string, req core.DispatchRequest, emit core.EmitFunc) (string, string, error) {
+func (a *Adapter) dispatchManagedAppServer(ctx context.Context, bin string, req core.DispatchRequest, emit core.EmitFunc) (sessionID, text string, dispatchErr error) {
+	stderr := core.NewTailBuffer(4 << 10)
+	a.diag.write(req.TaskID, "start resume=%t", req.SessionID != "")
+	defer func() {
+		tail := ""
+		if dispatchErr != nil {
+			tail = stderr.String()
+		}
+		a.diag.finish(req.TaskID, dispatchErr, tail)
+	}()
 	home := CodexHome()
 	effectiveCwd := strings.TrimSpace(req.Cwd)
 	if effectiveCwd == "" {
@@ -69,6 +61,7 @@ func (a *Adapter) dispatchManagedAppServer(ctx context.Context, bin string, req 
 	beforeImgs := snapshotGeneratedImages(home, req.SessionID)
 
 	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	trackKey := req.SessionID
 	if trackKey == "" {
 		trackKey = req.TaskID
@@ -76,7 +69,10 @@ func (a *Adapter) dispatchManagedAppServer(ctx context.Context, bin string, req 
 	turnHandle := a.track(trackKey, cancel)
 	defer func() { a.untrack(trackKey, turnHandle) }()
 
-	cmd := exec.CommandContext(runCtx, bin, "app-server")
+	// Process cleanup must not turn an RPC/stream failure into a user abort.
+	procCtx, stopProcess := context.WithCancel(runCtx)
+	defer stopProcess()
+	cmd := exec.CommandContext(procCtx, bin, "app-server")
 	cmd.WaitDelay = 2 * time.Second
 	proclimit.ConfigureCmd(cmd)
 	if env := envpath.EnvWithPrependDir(bin); env != nil {
@@ -93,8 +89,7 @@ func (a *Adapter) dispatchManagedAppServer(ctx context.Context, bin string, req 
 	if err != nil {
 		return req.SessionID, "", err
 	}
-	var stderr syncBuffer
-	cmd.Stderr = &stderr
+	cmd.Stderr = stderr
 
 	if err := cmd.Start(); err != nil {
 		return req.SessionID, "", err
@@ -112,7 +107,7 @@ func (a *Adapter) dispatchManagedAppServer(ctx context.Context, bin string, req 
 	var killOnce sync.Once
 	killTree := func() {
 		killOnce.Do(func() {
-			cancel()
+			stopProcess()
 			_ = stdin.Close()
 			if guard != nil {
 				_ = guard.Close()
@@ -156,7 +151,19 @@ func (a *Adapter) dispatchManagedAppServer(ctx context.Context, bin string, req 
 		})
 	}
 
-	callRPC := func(method string, params any) (json.RawMessage, error) {
+	// Bound both pipe writes and the blocking Scan. A timed-out connection
+	// cannot be reused: a late reply would belong to the abandoned request.
+	callRPC := func(method string, params any) (result json.RawMessage, err error) {
+		var code int
+		timer := time.AfterFunc(appRPCTimeout, killTree)
+		defer func() {
+			if !timer.Stop() {
+				result, err = nil, fmt.Errorf("%s timed out after %s: %w", method, appRPCTimeout, context.DeadlineExceeded)
+			}
+			if err != nil {
+				a.diag.write(req.TaskID, "rpc_error method=%s code=%d timeout=%t", method, code, errors.Is(err, context.DeadlineExceeded))
+			}
+		}()
 		nextID++
 		wantID := fmt.Sprintf("%d", nextID)
 		if err := writeJSON(map[string]any{
@@ -182,6 +189,7 @@ func (a *Adapter) dispatchManagedAppServer(ctx context.Context, bin string, req 
 			}
 			if strings.TrimSpace(string(msg.ID)) == wantID {
 				if msg.Error != nil {
+					code = msg.Error.Code
 					return nil, fmt.Errorf("%s: %s (code %d)", method, msg.Error.Message, msg.Error.Code)
 				}
 				return msg.Result, nil
@@ -200,7 +208,7 @@ func (a *Adapter) dispatchManagedAppServer(ctx context.Context, bin string, req 
 	failEarly := func(sid string, rpcErr error) (string, string, error) {
 		killTree()
 		_ = cmd.Wait()
-		if err := ctx.Err(); err != nil {
+		if err := runCtx.Err(); err != nil {
 			return sid, "", err
 		}
 		return sid, "", rpcErr
@@ -239,12 +247,12 @@ func (a *Adapter) dispatchManagedAppServer(ctx context.Context, bin string, req 
 		}
 		if _, err := callRPC("thread/resume", resumeParams); err != nil {
 			if strings.Contains(err.Error(), "is archived") {
-				if _, unarchErr := callRPC("thread/unarchive", map[string]any{"threadId": sessID}); unarchErr == nil {
+				if _, err = callRPC("thread/unarchive", map[string]any{"threadId": sessID}); err == nil {
 					_, err = callRPC("thread/resume", resumeParams)
 				}
 			}
 			if err != nil {
-				if req.AutoReused && ctx.Err() == nil && isMissingCodexThreadError(err) {
+				if req.AutoReused && runCtx.Err() == nil && isMissingCodexThreadError(err) {
 					// Auto-reused session was deleted or unreadable on disk; transparently start a fresh thread.
 					sessID = ""
 					fellBackNew = true
@@ -335,12 +343,21 @@ func (a *Adapter) dispatchManagedAppServer(ctx context.Context, bin string, req 
 			ID string `json:"id"`
 		} `json:"turn"`
 	}
-	_ = json.Unmarshal(turnRaw, &turnResp)
+	if err := json.Unmarshal(turnRaw, &turnResp); err != nil || turnResp.Turn.ID == "" {
+		return failEarly(sessID, errors.New("turn/start returned invalid turn id"))
+	}
 	targetTurnID := turnResp.Turn.ID
 
 	// 4. Stream notifications until turn/completed (single-goroutine select with 120ms output flush timer)
 	st := newAppStreamState()
 	turnCompleted := false
+	idleTimeout := time.Duration(req.IdleTimeoutSec) * time.Second
+	var idleCh <-chan time.Time
+	if idleTimeout > 0 {
+		ticker := time.NewTicker(min(idleTimeout, 5*time.Second))
+		defer ticker.Stop()
+		idleCh = ticker.C
+	}
 
 	linesCh := make(chan []byte, 32)
 	stopScan := make(chan struct{})
@@ -421,11 +438,27 @@ streamLoop:
 				replyDecline(msg.ID)
 				continue
 			}
+			retries := st.retryCount
 			done := handleAppServerNotification(msg.Method, msg.Params, sessID, targetTurnID, emit, st)
+			if retries != st.retryCount {
+				a.diag.write(req.TaskID, "willRetry count=%d", st.retryCount)
+			}
 			armFlush()
 			if done {
 				turnCompleted = true
 				break streamLoop
+			}
+		case now := <-idleCh:
+			if seconds := st.idleWarning(now, idleTimeout); seconds > 0 {
+				a.diag.write(req.TaskID, "idle seconds=%d", seconds)
+				if emit != nil {
+					emit(core.Event{
+						Kind:      core.EventStatus,
+						SessionID: sessID,
+						Text:      fmt.Sprintf("Codex 主线程已静默 %d 秒，仍在等待响应", seconds),
+						Meta:      map[string]any{"idleSec": seconds},
+					})
+				}
 			}
 		case <-flushCh:
 			flushCh = nil
@@ -459,7 +492,7 @@ streamLoop:
 		emit(core.Event{Kind: core.EventSessionUpdate, SessionID: sessID, Images: collected})
 	}
 
-	if err := ctx.Err(); err != nil {
+	if err := runCtx.Err(); err != nil {
 		return sessID, lastMsg, err
 	}
 	if st.streamErr != nil {
@@ -475,7 +508,7 @@ streamLoop:
 		}
 		return sessID, lastMsg, errors.New(errTxt)
 	}
-	if !turnCompleted && lastMsg == "" {
+	if !turnCompleted {
 		return sessID, lastMsg, errors.New("codex app-server exited before turn completed")
 	}
 	return sessID, lastMsg, nil
@@ -504,6 +537,7 @@ func isMissingCodexThreadError(err error) bool {
 }
 
 const (
+	appRPCTimeout       = 60 * time.Second
 	appToolOutputCap    = 8 << 10
 	appOutputFlushBytes = 1024
 	appOutputFlushEvery = 120 * time.Millisecond
@@ -514,7 +548,9 @@ type appStreamState struct {
 	lastMsg           string
 	imgPaths          []string
 	streamErr         error
-	lastRetry         string
+	retryCount        int
+	lastFrame         time.Time
+	lastWarning       time.Time
 	sawReasoningDelta map[string]bool
 	sawPlanDelta      map[string]bool
 	outBytes          map[string]int
@@ -528,6 +564,7 @@ type appStreamState struct {
 
 func newAppStreamState() *appStreamState {
 	return &appStreamState{
+		lastFrame:         time.Now(),
 		sawReasoningDelta: make(map[string]bool),
 		sawPlanDelta:      make(map[string]bool),
 		outBytes:          make(map[string]int),
@@ -535,6 +572,15 @@ func newAppStreamState() *appStreamState {
 		ansiCarry:         make(map[string]string),
 		streamedTail:      make(map[string]string),
 	}
+}
+
+func (st *appStreamState) idleWarning(now time.Time, threshold time.Duration) int {
+	idle := now.Sub(st.lastFrame)
+	if threshold <= 0 || idle < threshold || now.Sub(st.lastWarning) < threshold {
+		return 0
+	}
+	st.lastWarning = now
+	return int(idle / time.Second)
 }
 
 func (st *appStreamState) hasPendingOutput() bool {
@@ -883,56 +929,75 @@ func handleAppServerNotification(
 	emit core.EmitFunc,
 	st *appStreamState,
 ) bool {
-	if strings.HasPrefix(method, "item/") {
-		st.lastRetry = ""
-	}
-	if method == "item/commandExecution/outputDelta" || method == "item/fileChange/outputDelta" {
-		var p struct {
-			ItemID string `json:"itemId"`
-			Delta  string `json:"delta"`
-		}
-		if json.Unmarshal(params, &p) == nil {
-			st.appendToolOutput(p.ItemID, p.Delta, sessID, emit)
-		}
+	// v2 routes item/error frames by params.threadId and params.turnId.
+	// Older senders may omit those fields. Completion uses params.turn.id.
+	if !strings.HasPrefix(method, "item/") && method != "error" && method != "turn/completed" {
 		return false
 	}
+	var p struct {
+		ThreadID  string         `json:"threadId"`
+		TurnID    string         `json:"turnId"`
+		ItemID    string         `json:"itemId"`
+		Delta     string         `json:"delta"`
+		Item      *appThreadItem `json:"item"`
+		WillRetry bool           `json:"willRetry"`
+		Error     *struct {
+			Message string `json:"message"`
+		} `json:"error"`
+		Turn *struct {
+			ID     string `json:"id"`
+			Status string `json:"status"`
+			Error  *struct {
+				Message string `json:"message"`
+			} `json:"error"`
+		} `json:"turn"`
+	}
+	if json.Unmarshal(params, &p) != nil || (p.ThreadID != "" && p.ThreadID != sessID) ||
+		(p.TurnID != "" && targetTurnID != "" && p.TurnID != targetTurnID) {
+		return false
+	}
+	switch method {
+	case "turn/completed":
+		if p.Turn == nil || (targetTurnID != "" && p.Turn.ID != targetTurnID) || p.Turn.Status == "inProgress" {
+			return false
+		}
+	case "item/started", "item/completed":
+		if p.Item == nil {
+			return false
+		}
+	case "error":
+		if p.Error == nil || p.Error.Message == "" {
+			return false
+		}
+	}
 
+	st.lastFrame, st.lastWarning = time.Now(), time.Time{}
+	if strings.HasPrefix(method, "item/") {
+		st.retryCount = 0
+	}
+	if method == "item/commandExecution/outputDelta" || method == "item/fileChange/outputDelta" {
+		st.appendToolOutput(p.ItemID, p.Delta, sessID, emit)
+		return false
+	}
 	st.flushPendingOutput(sessID, emit)
 
 	switch method {
 	case "item/agentMessage/delta":
-		var p struct {
-			Delta string `json:"delta"`
-		}
-		if json.Unmarshal(params, &p) == nil && p.Delta != "" {
+		if p.Delta != "" {
 			st.deltaBuf.WriteString(p.Delta)
 			if emit != nil {
 				emit(core.Event{Kind: core.EventDelta, SessionID: sessID, Role: "assistant", Text: p.Delta})
 			}
 		}
 
-	case "item/reasoning/summaryTextDelta", "item/reasoning/textDelta":
-		var p struct {
-			ItemID string `json:"itemId"`
-			Delta  string `json:"delta"`
-		}
-		if json.Unmarshal(params, &p) == nil && p.Delta != "" {
+	case "item/reasoning/summaryTextDelta", "item/reasoning/textDelta", "item/plan/delta":
+		if p.Delta != "" {
 			if p.ItemID != "" {
-				st.sawReasoningDelta[p.ItemID] = true
-			}
-			if emit != nil {
-				emit(core.Event{Kind: core.EventThinking, SessionID: sessID, Role: "assistant", Text: p.Delta})
-			}
-		}
-
-	case "item/plan/delta":
-		var p struct {
-			ItemID string `json:"itemId"`
-			Delta  string `json:"delta"`
-		}
-		if json.Unmarshal(params, &p) == nil && p.Delta != "" {
-			if p.ItemID != "" {
-				st.sawPlanDelta[p.ItemID] = true
+				if method == "item/plan/delta" {
+					st.sawPlanDelta[p.ItemID] = true
+				} else {
+					st.sawReasoningDelta[p.ItemID] = true
+				}
 			}
 			if emit != nil {
 				emit(core.Event{Kind: core.EventThinking, SessionID: sessID, Role: "assistant", Text: p.Delta})
@@ -945,14 +1010,11 @@ func handleAppServerNotification(
 		}
 
 	case "item/started":
-		var p struct {
-			Item appThreadItem `json:"item"`
-		}
-		if json.Unmarshal(params, &p) == nil && emit != nil {
+		if emit != nil {
 			if p.Item.Type == "reasoning" || p.Item.Type == "plan" {
 				emit(core.Event{Kind: core.EventThinking, SessionID: sessID, Role: "assistant"})
 			} else if isAppToolItem(p.Item.Type) {
-				desc := describeAppToolItem(p.Item, false)
+				desc := describeAppToolItem(*p.Item, false)
 				emit(core.Event{
 					Kind:       core.EventToolStart,
 					SessionID:  sessID,
@@ -966,12 +1028,6 @@ func handleAppServerNotification(
 		}
 
 	case "item/completed":
-		var p struct {
-			Item appThreadItem `json:"item"`
-		}
-		if json.Unmarshal(params, &p) != nil {
-			return false
-		}
 		switch p.Item.Type {
 		case "agentMessage":
 			if p.Item.Text != "" {
@@ -1002,7 +1058,7 @@ func handleAppServerNotification(
 				st.imgPaths = append(st.imgPaths, p.Item.SavedPath)
 			}
 			if emit != nil {
-				desc := describeAppToolItem(p.Item, true)
+				desc := describeAppToolItem(*p.Item, true)
 				emit(core.Event{
 					Kind:       core.EventToolEnd,
 					SessionID:  sessID,
@@ -1016,7 +1072,7 @@ func handleAppServerNotification(
 			}
 		default:
 			if isAppToolItem(p.Item.Type) && emit != nil {
-				desc := describeAppToolItem(p.Item, true)
+				desc := describeAppToolItem(*p.Item, true)
 				streamed := st.takeStreamedOutput(p.Item.ID)
 				if streamed != "" {
 					if p.Item.Type == "fileChange" && desc.isError {
@@ -1050,41 +1106,22 @@ func handleAppServerNotification(
 		}
 
 	case "error":
-		var p struct {
-			WillRetry bool `json:"willRetry"`
-			Error     *struct {
-				Message string `json:"message"`
-			} `json:"error"`
-		}
-		if json.Unmarshal(params, &p) == nil && p.Error != nil && p.Error.Message != "" {
-			if !p.WillRetry {
-				st.streamErr = errors.New(p.Error.Message)
-			} else if msg := core.CompactOneLine(p.Error.Message, 160); emit != nil && msg != st.lastRetry {
-				st.lastRetry = msg
-				emit(core.Event{Kind: core.EventStatus, SessionID: sessID, Text: "正在重试 · " + msg})
+		if !p.WillRetry {
+			st.streamErr = errors.New(p.Error.Message)
+		} else {
+			st.retryCount++
+			if emit != nil {
+				text := fmt.Sprintf("正在重试 · 第 %d 次 · %s", st.retryCount, core.CompactOneLine(p.Error.Message, 160))
+				emit(core.Event{Kind: core.EventStatus, SessionID: sessID, Text: text})
 			}
 		}
 
 	case "turn/completed":
-		var p struct {
-			Turn struct {
-				ID     string `json:"id"`
-				Status string `json:"status"`
-				Error  *struct {
-					Message string `json:"message"`
-				} `json:"error"`
-			} `json:"turn"`
-		}
-		if json.Unmarshal(params, &p) == nil {
-			if targetTurnID != "" && p.Turn.ID != "" && p.Turn.ID != targetTurnID {
-				return false
-			}
-			if p.Turn.Status == "failed" || p.Turn.Status == "interrupted" {
-				if p.Turn.Error != nil && p.Turn.Error.Message != "" {
-					st.streamErr = errors.New(p.Turn.Error.Message)
-				} else if st.streamErr == nil {
-					st.streamErr = fmt.Errorf("turn %s", p.Turn.Status)
-				}
+		if p.Turn.Status != "" && p.Turn.Status != "completed" {
+			if p.Turn.Error != nil && p.Turn.Error.Message != "" {
+				st.streamErr = errors.New(p.Turn.Error.Message)
+			} else if st.streamErr == nil {
+				st.streamErr = fmt.Errorf("turn %s", p.Turn.Status)
 			}
 		}
 		return true

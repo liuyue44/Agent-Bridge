@@ -7,9 +7,24 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/antigravity/agent-bridge/internal/core"
 )
+
+func TestModelActivity(t *testing.T) {
+	at := time.Now().Add(-time.Minute)
+	s := toModelSessions([]core.SessionInfo{{
+		Status: core.TaskRunning, LastActivity: "retry", LastEventAt: at,
+	}})[0]
+	if s.LastActivity != "retry" || !s.LastEventAt.Equal(at) || s.IdleSec < 60 {
+		t.Fatalf("missing session activity: %+v", s)
+	}
+	task := toModelTask(&core.TaskRecord{Status: core.TaskRunning, LastActivity: "retry", LastEventAt: at}, false, false)
+	if task.LastActivity != "retry" || !task.LastEventAt.Equal(at) || task.IdleSec < 60 {
+		t.Fatalf("missing task activity: %+v", task)
+	}
+}
 
 func TestServerHandshakeAndResources(t *testing.T) {
 	store := core.NewStore(t.TempDir())
