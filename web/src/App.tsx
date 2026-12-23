@@ -29,7 +29,7 @@ import {
   type TraceBlockData,
   type TraceStep,
 } from "./components/TraceBlock";
-import { WorkersOverview } from "./components/WorkersOverview";
+import { TaskNotice, WorkersOverview } from "./components/WorkersOverview";
 import type {
   AgentHealth,
   AgentKind,
@@ -1026,6 +1026,10 @@ export function AppView() {
           }
           if (!Array.isArray(data.events) || data.events.length === 0) continue;
           const events: BridgeEvent[] = data.events;
+          if (!data.tasks && events.some((ev) => ev.kind === "task_delivered")) {
+            const delivered = new Set(events.filter((ev) => ev.kind === "task_delivered").map((ev) => ev.taskId));
+            setTasks((prev) => prev.map((t) => delivered.has(t.id) ? { ...t, resultDelivered: true } : t));
+          }
           let split = events.length;
           while (
             split > 0 &&
@@ -2010,6 +2014,7 @@ export function AppView() {
                   </div>
                 </div>
 
+                <TaskNotice task={activeTasks[0]} canMessageHost={canMessageHost} />
                 <div className="session-meta-line">
                   <button
                     type="button"

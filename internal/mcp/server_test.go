@@ -287,6 +287,101 @@ func TestDispatchWaitResultPolicy(t *testing.T) {
 		if payload["waitMaxResultChars"] != float64(tc.want) || !strings.HasSuffix(cmd, suffix) {
 			t.Fatalf("unexpected dispatch for limit %d: %v", tc.policy, payload)
 		}
+		action, _ := payload["nextAction"].(string)
+		if !strings.Contains(action, "does NOT auto-wake") || !strings.Contains(action, fmt.Sprintf("WaitMsBeforeAsync=500, NotificationTimeoutSeconds=%.0f", payload["waitTimeoutSec"])) {
+			t.Fatalf("missing background wait instructions: %s", action)
+		}
+		if task, _ := hub.Store.GetTask(payload["taskId"].(string)); task.DispatchedBy != "mcp" {
+			t.Fatalf("wrong dispatch source: %+v", task)
+		}
+	}
+
+	srv.WaitUnavailable = true
+	res, err := srv.toolIndex["agent_dispatch"].Handler(t.Context(), json.RawMessage(`{"agent":"codex","prompt":"offline","new_session":true}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if text := res.Content[0].Text; !strings.Contains(text, `"nextAction":"IPC wait is unavailable`) || strings.Contains(text, "waitCommand") {
+		t.Fatalf("unexpected offline guidance: %s", text)
+	}
+	res, err = srv.toolIndex["app_dispatch"].Handler(t.Context(), json.RawMessage(`{"agent":"codex","prompt":"board","dispatchedBy":"mcp"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if task := res.StructuredContent.(map[string]any)["task"].(*core.TaskRecord); task.DispatchedBy != "ui" {
+		t.Fatalf("wrong board dispatch source: %+v", task)
+	}
+}
+
+func TestBoardAndTaskWaitGuidance(t *testing.T) {
+	store := core.NewStore("")
+	hub := core.NewHub(core.NewRegistry(), store)
+	defer hub.Close()
+	srv := NewServer("test-bridge", "test", nil)
+	srv.WaitEndpoint = "test-pipe"
+	RegisterBridgeTools(srv, hub, nil)
+	call := func(name, args string) *ToolResult {
+		t.Helper()
+		res, err := srv.toolIndex[name].Handler(t.Context(), json.RawMessage(args))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res
+	}
+	task := core.TaskRecord{ID: "tsk_1", Agent: core.AgentCodex, SessionKey: "codex:s", Status: core.TaskRunning, DispatchedBy: "mcp"}
+	store.PutTask(&task)
+	const focus = `{"session_key":"codex:pending-tsk_1"}`
+	const single = `{"task_id":"tsk_1"}`
+	board := call("agent_open_board", focus)
+	sc := board.StructuredContent.(map[string]any)
+	if len(sc) != 1 || sc["focusSessionKey"] != task.SessionKey || !strings.Contains(board.Content[0].Text, "tsk_1 has NO active waitCommand") {
+		t.Fatalf("missing focused warning: %+v", board)
+	}
+	if text := call("agent_open_board", `{"session_key":"codex:other"}`).Content[0].Text; text != "Agent Bridge board focused: codex:other" {
+		t.Fatalf("warning leaked to another session: %s", text)
+	}
+	if text := call("agent_get_task", single).Content[0].Text; !strings.Contains(text, " wait --pipe test-pipe tsk_1") || !strings.Contains(text, "background run_command") {
+		t.Fatalf("missing recovery command: %s", text)
+	}
+	checkQuiet := func() {
+		t.Helper()
+		if text := call("agent_open_board", "{}").Content[0].Text; text != "Agent Bridge board opened." {
+			t.Fatalf("unexpected board warning: %s", text)
+		}
+		if text := call("agent_get_task", single).Content[0].Text; strings.Contains(text, "waitCommand") || strings.Contains(text, "nextAction") {
+			t.Fatalf("unexpected guidance: %s", text)
+		}
+	}
+	srv.WaitUnavailable = true
+	checkQuiet()
+	srv.WaitUnavailable = false
+
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	v, _, _ := store.StateSince(0, 0)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		store.WaitTasks(ctx, []string{task.ID}, "all")
+	}()
+	store.WaitUpdates(ctx, 0, "", 1, v)
+	if !store.HasActiveWaiter(task.ID) {
+		t.Fatal("waiter did not attach")
+	}
+	checkQuiet()
+	cancel()
+	<-done
+	task.Status = core.TaskCompleted
+	store.PutTask(&task)
+	if text := call("agent_get_task", "{}").Content[0].Text; strings.Contains(text, "waitCommand") || strings.Contains(text, "nextAction") {
+		t.Fatalf("task list included wait guidance: %s", text)
+	}
+	if got, _ := store.GetTask(task.ID); got.ResultDelivered {
+		t.Fatal("list consumed the result")
+	}
+	checkQuiet()
+	if got, _ := store.GetTask(task.ID); !got.ResultDelivered {
+		t.Fatal("single lookup did not mark delivery")
 	}
 }
 

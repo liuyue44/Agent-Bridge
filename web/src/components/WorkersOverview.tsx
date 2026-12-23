@@ -10,6 +10,34 @@ import {
 } from "@tabler/icons-react";
 import type { AgentKind, ResourcePolicy, SessionInfo, TaskRecord } from "../types";
 
+function WaitWarning({ createdAt }: { createdAt: string }) {
+  const deadline = Date.parse(createdAt) + 8000;
+  const [visible, setVisible] = useState(() => Date.now() >= deadline);
+  useEffect(() => {
+    if (visible) return;
+    const timer = setTimeout(() => setVisible(true), deadline - Date.now());
+    return () => clearTimeout(timer);
+  }, [deadline, visible]);
+  return visible ? (
+    <div className="task-notice wait-warning" role="status">主控未挂 wait · 完成后不会自动唤醒</div>
+  ) : null;
+}
+
+export function TaskNotice({ task, canMessageHost }: { task?: TaskRecord; canMessageHost: boolean }) {
+  if (task?.dispatchedBy !== "mcp") return null;
+  if (task.status === "running" && !task.waitAttached) {
+    return <WaitWarning key={task.id} createdAt={task.createdAt} />;
+  }
+  if ((task.status === "completed" || task.status === "failed") && !task.resultDelivered) {
+    return (
+      <div className="task-notice" role="status">
+        主控未接取结果{canMessageHost && " · 可点「回传」发给 Gemini"}
+      </div>
+    );
+  }
+  return null;
+}
+
 interface WorkersOverviewProps {
   sessions: SessionInfo[];
   tasks: TaskRecord[];
@@ -145,6 +173,8 @@ export function WorkersOverview({
                 : s.cwd || s.sessionId.slice(0, 16))}
           </span>
         </div>
+
+        <TaskNotice task={latestTask} canMessageHost={canMessageHost} />
 
         {(mem > 0 || (s.activeProcs || 0) > 0 || (s.memoryLimitMb || 0) > 0) && (
           <div className="mem-row">

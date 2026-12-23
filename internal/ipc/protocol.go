@@ -2,6 +2,17 @@ package ipc
 
 import "github.com/antigravity/agent-bridge/internal/core"
 
+type TaskStatusRequest struct {
+	Type    string   `json:"type"`
+	TaskIDs []string `json:"taskIds"`
+}
+
+type TaskStatusResponse struct {
+	Type  string             `json:"type"`
+	Tasks []*core.TaskRecord `json:"tasks"`
+	Error string             `json:"error,omitempty"`
+}
+
 type WaitRequest struct {
 	Type       string   `json:"type"`
 	TaskIDs    []string `json:"taskIds"`

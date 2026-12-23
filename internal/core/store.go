@@ -43,6 +43,7 @@ type Store struct {
 	aliasCwds         map[SessionKey]string
 	owned             map[SessionKey]bool
 	tasks             map[string]*TaskRecord
+	taskWaiters       map[string]int
 	events            []Event
 	sessEvents        map[SessionKey][]Event
 	policy            ResourcePolicy
@@ -66,6 +67,7 @@ func NewStore(dataDir string) *Store {
 		aliasCwds:    make(map[SessionKey]string),
 		owned:        make(map[SessionKey]bool),
 		tasks:        make(map[string]*TaskRecord),
+		taskWaiters:  make(map[string]int),
 		sessEvents:   make(map[SessionKey][]Event),
 		policy: ResourcePolicy{
 			SoftWarnMB:         1536,
@@ -116,6 +118,10 @@ func (s *Store) appendEvent(ev Event, activity string) Event {
 	ev.Command = truncateUTF8Bytes(ev.Command, toolOutputLimit)
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.appendEventLocked(ev, activity)
+}
+
+func (s *Store) appendEventLocked(ev Event, activity string) Event {
 	ev.Text = truncateUTF8Bytes(ev.Text, s.policy.renderMaxBytes())
 	s.nextSeq++
 	ev.Seq = s.nextSeq
@@ -860,6 +866,7 @@ func (s *Store) PutTask(task *TaskRecord) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	cp := cloneTaskRecord(task)
+	cp.WaitAttached = false
 	s.putTaskLocked(&cp)
 	s.stateChangedLocked()
 	s.scheduleSaveLocked()
@@ -884,8 +891,65 @@ func (s *Store) GetTask(id string) (*TaskRecord, bool) {
 	if !ok {
 		return nil, false
 	}
+	return s.taskViewLocked(t), true
+}
+
+func (s *Store) taskViewLocked(t *TaskRecord) *TaskRecord {
 	cp := *t
-	return &cp, true
+	cp.WaitAttached = s.taskWaiters[t.ID] > 0
+	return &cp
+}
+
+// SnapshotTasks observes live waiters without attaching or consuming results.
+func (s *Store) SnapshotTasks(ids []string) []*TaskRecord {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]*TaskRecord, 0, len(ids))
+	for _, id := range ids {
+		if t := s.tasks[id]; t != nil {
+			out = append(out, s.taskViewLocked(t))
+		}
+	}
+	return out
+}
+
+func (s *Store) HasActiveWaiter(taskID string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.taskWaiters[taskID] > 0
+}
+
+func (s *Store) UnwatchedRunningMCPTasks(sessionKey SessionKey) []*TaskRecord {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var out []*TaskRecord
+	for _, t := range s.tasks {
+		if t.Status == TaskRunning && t.DispatchedBy == "mcp" &&
+			(sessionKey == "" || t.SessionKey == sessionKey) && s.taskWaiters[t.ID] == 0 {
+			out = append(out, s.taskViewLocked(t))
+		}
+	}
+	return out
+}
+
+func (s *Store) MarkTaskDelivered(taskID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if t := s.tasks[taskID]; t != nil && isTerminal(t.Status) {
+		s.markTaskDeliveredLocked(t)
+	}
+}
+
+func (s *Store) markTaskDeliveredLocked(t *TaskRecord) {
+	if t.ResultDelivered {
+		return
+	}
+	t.ResultDelivered = true
+	s.scheduleSaveLocked()
+	// A late wait should clear the board hint without invalidating the full snapshot.
+	s.appendEventLocked(Event{
+		Kind: EventTaskDelivered, TaskID: t.ID, Agent: t.Agent, SessionKey: t.SessionKey, SessionID: t.SessionID,
+	}, "")
 }
 
 func (s *Store) ListTasks(limit int) []*TaskRecord {
@@ -897,8 +961,7 @@ func (s *Store) ListTasks(limit int) []*TaskRecord {
 func (s *Store) listTasksLocked(limit int) []*TaskRecord {
 	out := make([]*TaskRecord, 0, len(s.tasks))
 	for _, t := range s.tasks {
-		cp := *t
-		out = append(out, &cp)
+		out = append(out, s.taskViewLocked(t))
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.After(out[j].CreatedAt) })
 	if limit > 0 && len(out) > limit {
@@ -925,48 +988,90 @@ func (s *Store) stateChangedLocked() {
 // WaitTasks blocks until tasks finish: mode="any" returns on first terminal task,
 // mode="all" returns when all specified tasks reach a terminal state.
 func (s *Store) WaitTasks(ctx context.Context, ids []string, mode string) []*TaskRecord {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	terminalOnly := s.waitTasksLocked(ctx, ids, mode)
+	return s.snapshotTasksLocked(ids, terminalOnly)
+}
+
+// Release this caller's registrations before taking its return snapshot.
+// Only a successful "any" wait omits unfinished tasks.
+func (s *Store) waitTasksLocked(ctx context.Context, ids []string, mode string) bool {
+	attached := make(map[string]bool)
+	defer func() {
+		changed := false
+		for id := range attached {
+			s.taskWaiters[id]--
+			if s.taskWaiters[id] == 0 {
+				delete(s.taskWaiters, id)
+				if t := s.tasks[id]; t != nil && t.Status == TaskRunning {
+					changed = true
+				}
+			}
+		}
+		if changed {
+			s.stateChangedLocked()
+		}
+	}()
+
 	for {
-		s.mu.RLock()
-		done := make([]*TaskRecord, 0, len(ids))
-		allDone := true
+		done := 0
+		needsAttach := false
 		for _, id := range ids {
-			t, ok := s.tasks[id]
-			if !ok {
-				allDone = false
+			t := s.tasks[id]
+			if t == nil {
 				continue
 			}
 			if isTerminal(t.Status) {
-				cp := *t
-				done = append(done, &cp)
-			} else {
-				allDone = false
+				done++
+			} else if !attached[id] {
+				needsAttach = true
 			}
 		}
+		if done > 0 && (mode == "any" || done == len(ids)) {
+			return mode == "any"
+		}
+		if ctx.Err() != nil {
+			return false
+		}
+		if needsAttach {
+			changed := false
+			for _, id := range ids {
+				t := s.tasks[id]
+				if t == nil || isTerminal(t.Status) || attached[id] {
+					continue
+				}
+				attached[id] = true
+				s.taskWaiters[id]++
+				if s.taskWaiters[id] == 1 && t.Status == TaskRunning {
+					changed = true
+				}
+			}
+			if changed {
+				s.stateChangedLocked()
+			}
+		}
+		// Capture the channel under the same lock as the completion check.
 		ch := s.notifyCh
-		s.mu.RUnlock()
-
-		if mode == "any" && len(done) > 0 {
-			return done
-		}
-		if allDone && len(ids) > 0 {
-			return done
-		}
+		s.mu.Unlock()
 		select {
 		case <-ch:
 		case <-ctx.Done():
-			return s.snapshotTasks(ids)
 		}
+		s.mu.Lock()
 	}
 }
 
-func (s *Store) snapshotTasks(ids []string) []*TaskRecord {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+func (s *Store) snapshotTasksLocked(ids []string, terminalOnly bool) []*TaskRecord {
 	out := make([]*TaskRecord, 0, len(ids))
 	for _, id := range ids {
 		if t, ok := s.tasks[id]; ok {
-			cp := *t
-			out = append(out, &cp)
+			if isTerminal(t.Status) {
+				s.markTaskDeliveredLocked(t)
+			} else if terminalOnly {
+				continue
+			}
+			out = append(out, s.taskViewLocked(t))
 		}
 	}
 	return out
@@ -1053,6 +1158,7 @@ func (s *Store) load() {
 	}
 	s.onboardingVersion = st.OnboardingVersion
 	for _, t := range st.Tasks {
+		t.WaitAttached = false
 		if t.Status == TaskRunning || t.Status == TaskQueued {
 			t.Status = TaskAborted
 			t.LastActivity = "已中止"

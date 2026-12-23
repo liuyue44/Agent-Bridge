@@ -1,0 +1,11 @@
+{
+  "agent-bridge-wait-guard": {
+    "Stop": [
+      {
+        "type": "command",
+        "command": "bin\\agent-bridge.exe hook stop",
+        "timeout": 5
+      }
+    ]
+  }
+}

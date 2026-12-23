@@ -766,6 +766,22 @@ textarea:focus-visible {
   flex-wrap: wrap;
 }
 
+.task-notice {
+  --notice-color: var(--accent);
+  align-self: flex-start;
+  padding: 4px 8px;
+  border-inline-start: 2px solid var(--notice-color);
+  border-radius: 3px;
+  background: color-mix(in srgb, var(--notice-color) 10%, transparent);
+  color: color-mix(in srgb, var(--notice-color) 40%, var(--fg-1));
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.task-notice.wait-warning {
+  --notice-color: var(--warn);
+}
+
 .session-meta-top {
   display: flex;
   align-items: center;

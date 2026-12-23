@@ -131,6 +131,7 @@ func (h *Hub) DispatchAsync(req DispatchRequest) (*TaskRecord, error) {
 
 	task := &TaskRecord{
 		ID:            req.TaskID,
+		DispatchedBy:  req.DispatchedBy,
 		Agent:         req.Agent,
 		SessionKey:    sessKey,
 		SessionID:     tempSessID,

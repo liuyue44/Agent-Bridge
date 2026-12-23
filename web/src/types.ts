@@ -52,6 +52,9 @@ export interface SessionInfo {
 
 export interface TaskRecord {
   id: string;
+  dispatchedBy?: "mcp" | "ui";
+  waitAttached?: boolean;
+  resultDelivered?: boolean;
   agent: AgentKind;
   sessionKey: string;
   sessionId: string;
@@ -101,6 +104,7 @@ export interface BridgeEvent {
     | "message"
     | "task_done"
     | "task_error"
+    | "task_delivered"
     | "status";
   agent: AgentKind;
   sessionKey?: string;

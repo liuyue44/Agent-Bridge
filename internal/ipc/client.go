@@ -10,7 +10,41 @@ import (
 	"os"
 	"slices"
 	"time"
+
+	"github.com/antigravity/agent-bridge/internal/core"
 )
+
+// QueryTasks makes one read-only request within the caller's time budget.
+func QueryTasks(ctx context.Context, endpoint string, taskIDs []string) ([]*core.TaskRecord, error) {
+	if endpoint == "" {
+		endpoint = DefaultEndpoint()
+	}
+	conn, err := dialPipe(ctx, endpoint)
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close()
+	if deadline, ok := ctx.Deadline(); ok {
+		_ = conn.SetDeadline(deadline)
+	}
+	stop := context.AfterFunc(ctx, func() { conn.Close() })
+	defer stop()
+	req := TaskStatusRequest{Type: "task_status", TaskIDs: taskIDs}
+	if err := json.NewEncoder(conn).Encode(req); err != nil {
+		return nil, err
+	}
+	var resp TaskStatusResponse
+	if err := json.NewDecoder(conn).Decode(&resp); err != nil {
+		return nil, err
+	}
+	if resp.Type != "task_status_result" {
+		return nil, fmt.Errorf("unexpected task status response: %q", resp.Type)
+	}
+	if resp.Error != "" {
+		return nil, errors.New(resp.Error)
+	}
+	return resp.Tasks, nil
+}
 
 // WaitTasks shares one time budget across dialing, waiting and reconnecting.
 func WaitTasks(ctx context.Context, endpoint string, taskIDs []string, mode string, timeout time.Duration) (*WaitResponse, error) {

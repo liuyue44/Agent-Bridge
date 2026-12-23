@@ -2,6 +2,21 @@
 
 本文件记录 **Antigravity Agent Bridge** 各版本的主要功能更新与问题修复。
 
+## v0.3.15 (2026-12-23)
+
+### 防漏挂等待与唤醒闭环加固
+- **新增 Antigravity 引擎级 `Stop` Hook 硬拦截（`plugin/hooks.json` + `agent-bridge hook stop`）**：
+  - 当主控在本轮通过 `agent_dispatch` 派发外部任务却漏挂后台 `waitCommand` 并试图结束本轮（`NO_TOOL_CALL` 且 `fullyIdle: true`）时，钩子自动检查本对话当前轮次派发任务的实时挂载与交付状态，返回 `decision: "continue"` 强制拉回补挂等待命令（多并发自动合并为单条 `wait --mode all`，保留 `--pipe`/`--timeout`/`--max-result-chars`）；若任务已结束但主控未接取结果，则提示立即调用 `agent_get_task` 汇报；
+  - 已挂后台等待（`fullyIdle: false`）、用户取消/报错、明确要求“放养/不用等”、已触发续轮（`continuationActive: true`）及普通对话零拦截放行，故障严格 fail-open；同步支持 Windows（`bin\agent-bridge.exe`）与 macOS / Linux（`./bin/agent-bridge`）跨平台打包与热更新清理。
+- **后端实时等待挂载与结果交付追踪 + 只读 IPC 状态查询**：
+  - `TaskRecord` 新增 `dispatchedBy`（区分 `mcp` / `ui`）、实时 `waitAttached`（由 `Store.WaitTasks` 引用计数维护，仅在运行态 `0 ↔ 1` 切换时递增快照版本）与持久化 `resultDelivered`（首次交付通过轻量 `task_delivered` 事件增量同步前端）；
+  - 本地 Named Pipe / Unix Socket 新增只读 `task_status` 查询帧，供 `Stop` Hook 在 500ms 预算内精准检查状态且不消费任务结果。
+- **MCP 工具防漏挂提醒、看板 8 秒漏挂预警与规则强化**：
+  - `agent_dispatch` 描述与返回值新增 `nextAction` 强提示，明确 `agent_dispatch` 不会自动唤醒主控；`agent_open_board` 与 `agent_get_task` 检测到未挂 `wait` 的运行中 MCP 任务时即时告警并附带补挂命令；
+  - 右侧看板针对 MCP 派发任务新增 8 秒宽限期后的「主控未挂 wait · 完成后不会自动唤醒」及终态未接取「可点回传发给 Gemini」提示；`plugin/rules/AGENTS.md` 与 `SKILL.md` 将强制后台 `wait` 规则置顶。
+
+---
+
 ## v0.3.14 (2026-12-16)
 
 ### 问题修复与可观测性增强（回应 Issue #1）

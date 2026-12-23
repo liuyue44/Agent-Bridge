@@ -703,6 +703,7 @@ func managedPluginTargets(pluginDir string) map[string]bool {
 	known := map[string]bool{
 		"plugin.json":                   true,
 		"mcp_config.json":               true,
+		"hooks.json":                    true,
 		"bin/agent-bridge":              true,
 		"bin/agent-bridge.exe":          true,
 		"rules/agents.md":               true,

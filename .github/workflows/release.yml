@@ -70,6 +70,8 @@ jobs:
             if [[ "${goos}" != "windows" ]]; then
               sed 's#"bin/agent-bridge\.exe"#"bin/agent-bridge"#g' \
                 plugin/mcp_config.json > "${stage}/mcp_config.json"
+              sed 's#bin\\\\agent-bridge\.exe#./bin/agent-bridge#g' \
+                plugin/hooks.json > "${stage}/hooks.json"
             fi
 
             local zip_name="antigravity-agent-bridge-${TAG}-${goos}-${goarch}.zip"

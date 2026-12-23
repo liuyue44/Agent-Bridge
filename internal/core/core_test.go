@@ -66,7 +66,8 @@ func TestStoreEventTruncationAndPersistenceFlush(t *testing.T) {
 		t.Fatalf("unlimited message sizes: text=%d output=%d command=%d", len(ev.Text), len(ev.Output), len(ev.Command))
 	}
 
-	s.PutTask(&TaskRecord{ID: "t-persist", Status: TaskCompleted, Result: "saved", CreatedAt: time.Now()})
+	s.PutTask(&TaskRecord{ID: "t-persist", Status: TaskCompleted, Result: "saved", DispatchedBy: "mcp", CreatedAt: time.Now()})
+	s.MarkTaskDelivered("t-persist")
 	if err := s.Close(); err != nil {
 		t.Fatalf("Close flush error: %v", err)
 	}
@@ -77,7 +78,7 @@ func TestStoreEventTruncationAndPersistenceFlush(t *testing.T) {
 		t.Fatalf("expected persisted unlimited render policy, got %+v", reloaded.Policy())
 	}
 	got, ok := reloaded.GetTask("t-persist")
-	if !ok || got.Result != "saved" {
+	if !ok || got.Result != "saved" || got.DispatchedBy != "mcp" || !got.ResultDelivered || got.WaitAttached {
 		t.Fatalf("expected persisted task after flush, got %+v ok=%v", got, ok)
 	}
 }
@@ -125,8 +126,81 @@ func TestWaitTasksCompletionBeforeSelect(t *testing.T) {
 		s.PutTask(&TaskRecord{ID: "t", Status: TaskCompleted})
 	}}
 	got := s.WaitTasks(wait, []string{"t"}, "all")
-	if ctx.Err() != nil || len(got) != 1 || got[0].Status != TaskCompleted {
+	if ctx.Err() != nil || len(got) != 1 || got[0].Status != TaskCompleted || !got[0].ResultDelivered || got[0].WaitAttached {
 		t.Fatalf("missed completion: tasks=%v err=%v", got, ctx.Err())
+	}
+}
+
+func TestWaiterLifecycle(t *testing.T) {
+	s := NewStore("")
+	s.PutTask(&TaskRecord{ID: "t", Status: TaskRunning, DispatchedBy: "mcp", SessionKey: "codex:a"})
+	s.PutTask(&TaskRecord{ID: "other", Status: TaskRunning, DispatchedBy: "mcp", SessionKey: "codex:b"})
+	s.PutTask(&TaskRecord{ID: "ui", Status: TaskRunning, DispatchedBy: "ui", SessionKey: "codex:a"})
+	s.PutTask(&TaskRecord{ID: "done", Status: TaskCompleted, DispatchedBy: "mcp", SessionKey: "codex:a"})
+	if tasks := s.UnwatchedRunningMCPTasks("codex:a"); len(tasks) != 1 || tasks[0].ID != "t" {
+		t.Fatalf("unexpected unwatched tasks: %+v", tasks)
+	}
+	version, _, _ := s.StateSince(0, 0)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	outer := &onWaitContext{Context: ctx, hook: func() {
+		v, _, tasks := s.StateSince(version, 0)
+		task, _ := s.GetTask("t")
+		if v != version+1 || !task.WaitAttached || !s.HasActiveWaiter("t") || len(tasks) != 4 {
+			t.Error("first waiter not visible")
+		}
+		for _, task := range tasks {
+			if task.WaitAttached != (task.ID == "t") {
+				t.Errorf("incorrect snapshot: %+v", task)
+			}
+		}
+		if unwatched := s.UnwatchedRunningMCPTasks(""); len(unwatched) != 1 || unwatched[0].ID != "other" {
+			t.Errorf("unexpected global unwatched tasks: %+v", unwatched)
+		}
+		innerCtx, stop := context.WithCancel(ctx)
+		inner := &onWaitContext{Context: innerCtx, hook: stop}
+		got := s.WaitTasks(inner, []string{"t"}, "all")
+		if len(got) != 1 || !got[0].WaitAttached || !s.HasActiveWaiter("t") {
+			t.Error("inner cancellation detached the outer waiter")
+		}
+		if next, _, _ := s.StateSince(v, 0); next != v {
+			t.Error("overlapping waiters churned the snapshot")
+		}
+		cancel()
+	}}
+	got := s.WaitTasks(outer, []string{"done", "t"}, "all")
+	if len(got) != 2 || !got[0].ResultDelivered || got[1].ResultDelivered || got[1].WaitAttached {
+		t.Fatalf("wrong partial result: %+v", got)
+	}
+	if v, _, _ := s.StateSince(version, 0); v != version+2 || len(s.taskWaiters) != 0 {
+		t.Fatalf("last waiter cleanup: version=%d waiters=%v", v, s.taskWaiters)
+	}
+}
+
+func TestImmediateWaitDelivery(t *testing.T) {
+	s := NewStore("")
+	s.PutTask(&TaskRecord{ID: "done", Status: TaskFailed, DispatchedBy: "mcp"})
+	s.PutTask(&TaskRecord{ID: "run", Status: TaskRunning})
+	v, _, _ := s.StateSince(0, 0)
+	got := s.WaitTasks(t.Context(), []string{"run", "done"}, "any")
+	if len(got) != 1 || got[0].ID != "done" || !got[0].ResultDelivered {
+		t.Fatalf("missing immediate delivery: %+v", got)
+	}
+	s.MarkTaskDelivered("run")
+	s.MarkTaskDelivered("done")
+	run, _ := s.GetTask("run")
+	done, _ := s.GetTask("done")
+	if run.ResultDelivered || !done.ResultDelivered || s.HasActiveWaiter("run") {
+		t.Fatalf("unexpected delivery state: %+v %+v", run, done)
+	}
+	if next, _, _ := s.StateSince(v, 0); next != v {
+		t.Fatal("immediate wait changed snapshot version")
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	events, _ := s.WaitUpdates(ctx, 0, "", 10, v)
+	if len(events) != 1 || events[0].Kind != EventTaskDelivered || events[0].TaskID != "done" {
+		t.Fatalf("expected one incremental delivery: %+v", events)
 	}
 }
 

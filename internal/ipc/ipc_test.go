@@ -30,6 +30,48 @@ func testEndpoint(t *testing.T) string {
 	return filepath.Join(dir, "i.sock")
 }
 
+func TestQueryTasksReadOnly(t *testing.T) {
+	endpoint := testEndpoint(t)
+	store := core.NewStore("")
+	srv := NewServer(store)
+	if err := srv.Start(endpoint); err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	store.PutTask(&core.TaskRecord{ID: "running", Status: core.TaskRunning})
+	store.PutTask(&core.TaskRecord{ID: "done", Status: core.TaskCompleted})
+	store.PutTask(&core.TaskRecord{ID: "read", Status: core.TaskFailed, ResultDelivered: true})
+
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	version, _, _ := store.StateSince(0, 0)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		store.WaitTasks(ctx, []string{"running"}, "all")
+	}()
+	store.WaitUpdates(ctx, 0, "", 1, version)
+	version, _, _ = store.StateSince(version, 0)
+	tasks, err := QueryTasks(ctx, endpoint, []string{"running", "missing", "done", "read"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(tasks) != 3 || !tasks[0].WaitAttached || tasks[1].ResultDelivered || !tasks[2].ResultDelivered {
+		t.Fatalf("unexpected status snapshot: %+v", tasks)
+	}
+	if task, _ := store.GetTask("done"); task.ResultDelivered {
+		t.Fatal("query consumed a result")
+	}
+	if next, _, _ := store.StateSince(version, 0); next != version {
+		t.Fatal("query invalidated the snapshot")
+	}
+	if _, err := QueryTasks(ctx, endpoint, nil); err == nil {
+		t.Fatal("accepted empty task IDs")
+	}
+	cancel()
+	<-done
+}
+
 func TestIPCWaitAndHotBridge(t *testing.T) {
 	endpoint := testEndpoint(t)
 	store := core.NewStore("")

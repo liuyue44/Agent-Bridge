@@ -114,6 +114,7 @@ type ModelInfo struct {
 
 type DispatchRequest struct {
 	TaskID          string    `json:"taskId"`
+	DispatchedBy    string    `json:"dispatchedBy,omitempty"`
 	Agent           AgentKind `json:"agent"`
 	SessionID       string    `json:"sessionId,omitempty"`
 	Alias           string    `json:"alias,omitempty"`
@@ -140,6 +141,9 @@ type DispatchRequest struct {
 
 type TaskRecord struct {
 	ID              string      `json:"id"`
+	DispatchedBy    string      `json:"dispatchedBy,omitempty"`
+	WaitAttached    bool        `json:"waitAttached,omitempty"`
+	ResultDelivered bool        `json:"resultDelivered,omitempty"`
 	Agent           AgentKind   `json:"agent"`
 	SessionKey      SessionKey  `json:"sessionKey"`
 	SessionID       string      `json:"sessionId"`
@@ -185,6 +189,7 @@ const (
 	EventMessage       EventKind = "message"
 	EventTaskDone      EventKind = "task_done"
 	EventTaskError     EventKind = "task_error"
+	EventTaskDelivered EventKind = "task_delivered"
 	EventStatus        EventKind = "status"
 )
 

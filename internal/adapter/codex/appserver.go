@@ -22,7 +22,7 @@ import (
 	"github.com/antigravity/agent-bridge/internal/proclimit"
 )
 
-const bridgeClientVersion = "0.3.14"
+const bridgeClientVersion = "0.3.15"
 
 type appRPCMsg struct {
 	JSONRPC string          `json:"jsonrpc,omitempty"`

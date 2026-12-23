@@ -139,6 +139,17 @@ func (s *Server) handle(p *peer) {
 		return
 	}
 	switch frameType(scan.Bytes()) {
+	case "task_status":
+		var req TaskStatusRequest
+		resp := TaskStatusResponse{Type: "task_status_result"}
+		if err := json.Unmarshal(scan.Bytes(), &req); err != nil {
+			resp.Error = err.Error()
+		} else if len(req.TaskIDs) == 0 {
+			resp.Error = "task_status requires task IDs"
+		} else {
+			resp.Tasks = s.store.SnapshotTasks(req.TaskIDs)
+		}
+		_ = p.send(p.ctx, resp)
 	case "wait":
 		s.handleWait(p, scan)
 	case "hot_register":

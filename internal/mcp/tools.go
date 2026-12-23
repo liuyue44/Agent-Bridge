@@ -66,6 +66,8 @@ type modelTaskView struct {
 	GeneratedImages []string         `json:"generatedImages,omitempty"`
 	Error           string           `json:"error,omitempty"`
 	FinishedAt      *time.Time       `json:"finishedAt,omitempty"`
+	WaitCommand     string           `json:"waitCommand,omitempty"`
+	NextAction      string           `json:"nextAction,omitempty"`
 }
 
 func truncateRunes(s string, max int) (string, bool) {
@@ -341,7 +343,7 @@ func RegisterBridgeTools(s *Server, hub *core.Hub, upd *updater.Manager) {
 	s.AddTool(&ToolDef{
 		Name:        "agent_dispatch",
 		Title:       "Dispatch External Agent Task",
-		Description: "Dispatch a task asynchronously to Codex, OMP, or Pi. Automatically reuses an idle plugin-owned session in the same cwd within the short reuse window (default 30m) for follow-up rounds of the same job so the external agent keeps its loaded codebase context; pass session_id to target a specific session, or new_session=true for an unrelated task or clean-room review.",
+		Description: "Returns immediately. Unlike built-in subagents, agent_dispatch does NOT auto-notify or wake the coordinator on completion. Unless the user explicitly requested fire-and-forget, you MUST immediately run the returned waitCommand via background run_command (WaitMsBeforeAsync=500, NotificationTimeoutSeconds=waitTimeoutSec) BEFORE ending your turn. Dispatch to Codex, OMP, or Pi. Automatically reuses an idle plugin-owned session in the same cwd for the same job (default 30m). Pass session_id to target a session or new_session=true for an unrelated task or clean-room review.",
 		InputSchema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
@@ -393,6 +395,7 @@ func RegisterBridgeTools(s *Server, hub *core.Hub, upd *updater.Manager) {
 				return nil, err
 			}
 			task, err := hub.DispatchAsync(core.DispatchRequest{
+				DispatchedBy:    "mcp",
 				Agent:           in.Agent,
 				SessionID:       in.SessionID,
 				Alias:           in.Alias,
@@ -434,8 +437,10 @@ func RegisterBridgeTools(s *Server, hub *core.Hub, upd *updater.Manager) {
 			}
 			if s.WaitUnavailable {
 				payload["waitUnavailable"] = true
+				payload["nextAction"] = "IPC wait is unavailable; do NOT end your turn expecting auto-wakeup. Tell the user to monitor the board or check later with agent_get_task."
 			} else {
 				payload["waitCommand"] = formatWaitCommand(runtime.GOOS, exePath, s.WaitEndpoint, waitTimeout, policy.WaitMaxResultChars, task.ID)
+				payload["nextAction"] = fmt.Sprintf("REQUIRED: agent_dispatch does NOT auto-wake you on completion. Run waitCommand now via background run_command (WaitMsBeforeAsync=500, NotificationTimeoutSeconds=%d) — or combine concurrent taskIds into one 'wait --mode all' call — BEFORE ending your turn.", waitTimeout)
 			}
 			if task.AutoReused {
 				payload["autoReused"] = true
@@ -468,8 +473,8 @@ func RegisterBridgeTools(s *Server, hub *core.Hub, upd *updater.Manager) {
 			// Return only the focus directive; the board iframe fetches full state via app-only tools (zero model token overhead).
 			focusPayload := map[string]any{}
 			msg := "Agent Bridge board opened."
-			if in.SessionKey != "" {
-				resolvedKey := in.SessionKey
+			resolvedKey := in.SessionKey
+			if resolvedKey != "" {
 				if agentPart, pendingTail, ok := strings.Cut(string(in.SessionKey), ":pending-"); ok && agentPart != "" && pendingTail != "" {
 					if t, exists := hub.Store.GetTask(pendingTail); exists && string(t.Agent) == agentPart && t.SessionKey != "" {
 						resolvedKey = t.SessionKey
@@ -477,6 +482,15 @@ func RegisterBridgeTools(s *Server, hub *core.Hub, upd *updater.Manager) {
 				}
 				focusPayload["focusSessionKey"] = resolvedKey
 				msg = "Agent Bridge board focused: " + string(resolvedKey)
+			}
+			if !s.WaitUnavailable {
+				if tasks := hub.Store.UnwatchedRunningMCPTasks(resolvedKey); len(tasks) > 0 {
+					ids := make([]string, len(tasks))
+					for i, t := range tasks {
+						ids[i] = t.ID
+					}
+					msg += " [WARNING: running task " + strings.Join(ids, ", ") + " has NO active waitCommand attached yet — run waitCommand via background run_command before ending your turn, or you will NOT be woken up when it finishes.]"
+				}
 			}
 			return TextResult(msg, focusPayload), nil
 		},
@@ -558,7 +572,18 @@ func RegisterBridgeTools(s *Server, hub *core.Hub, upd *updater.Manager) {
 				if !ok {
 					return nil, fmt.Errorf("task not found: %s", in.TaskID)
 				}
-				b, _ := json.Marshal(toModelTask(t, in.IncludePrompt, false))
+				view := toModelTask(t, in.IncludePrompt, false)
+				switch t.Status {
+				case core.TaskCompleted, core.TaskFailed, core.TaskAborted:
+					hub.Store.MarkTaskDelivered(t.ID)
+				case core.TaskRunning:
+					if !t.WaitAttached && !s.WaitUnavailable {
+						policy := hub.Store.Policy()
+						view.WaitCommand = formatWaitCommand(runtime.GOOS, exePath, s.WaitEndpoint, policy.WaitTimeoutSec, policy.WaitMaxResultChars, t.ID)
+						view.NextAction = fmt.Sprintf("Run waitCommand now via background run_command (WaitMsBeforeAsync=500, NotificationTimeoutSeconds=%d) instead of polling agent_get_task.", policy.WaitTimeoutSec)
+					}
+				}
+				b, _ := json.Marshal(view)
 				return TextResult(string(b), nil), nil
 			}
 			if in.Limit <= 0 {
@@ -699,6 +724,7 @@ func RegisterBridgeTools(s *Server, hub *core.Hub, upd *updater.Manager) {
 			if err := json.Unmarshal(raw, &req); err != nil {
 				return nil, err
 			}
+			req.DispatchedBy = "ui"
 			if req.SessionID == "" && req.Alias == "" && !req.Resume && !req.AttachHot {
 				req.NewSession = true
 			}

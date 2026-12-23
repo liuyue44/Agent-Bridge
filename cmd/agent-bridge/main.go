@@ -26,12 +26,14 @@ import (
 	"github.com/antigravity/agent-bridge/internal/updater"
 )
 
-const version = "0.3.14"
+const version = "0.3.15"
 
 func main() {
 	args := os.Args[1:]
 	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
 		switch args[0] {
+		case "hook":
+			os.Exit(runHook(args[1:]))
 		case "wait":
 			os.Exit(runWait(args[1:]))
 		case "ext":

@@ -25,7 +25,7 @@ description: 通过 Antigravity Agent Bridge 统一调度本机 Codex、OMP 与 
      - `session_id` + `resume: true`：显式指定已有会话续聊（Codex 归档会话会自动尝试 `unarchive`）
      - `session_id` + `attach_hot: true`：热附着已打开的 Codex Desktop/TUI 或已装热扩展的 `pi` / `omp` TUI
      - `memory_limit_mb`：可选，为单个高内存子代理进程树设置内存硬上限（MB；0 表示沿用全局策略）
-   - 需要打开或切换聚焦右侧 **Agent Bridge** 面板时，紧接着调用 `agent_open_board(session_key)`（`agent_dispatch` 本身不重复声明 UI 入口，避免菜单重项）。
+   - 需要打开或切换聚焦右侧 **Agent Bridge** 面板时，可将 `agent_open_board(session_key)` 与后台 `run_command(waitCommand)` **并行调用**（`agent_dispatch` 本身不重复声明 UI 入口，且属于普通 MCP 调用、**不会自动唤醒主控**，切勿仅打开看板就结束本轮而漏挂 `waitCommand`）。
 3. **Codex 原生生图与参考图改图**：
    - 使用 `agent_dispatch(agent="codex", sandbox="read-only", cwd="<当前工作区>", ...)`：
      - 传参考图：使用 `images: ["/path/to/ref1.png", ...]`（或 Windows 路径）
@@ -38,7 +38,7 @@ description: 通过 Antigravity Agent Bridge 统一调度本机 Codex、OMP 与 
      - **代码层**：仅在外部输入、IO 与公共接口边界做必要校验，内部可信路径严禁堆砌冗余判空、重复验证包装层或假设性兜底代码。
 5. **零轮询休眠与省额度调度（强制）**：
    - **任务分流**：1–2 步可完成的轻量读改由主控直接处理；多文件修改、长程编译调试、批量代码审查与原生生图再派发外部 Agent，以最大化节省主控额度。
-   - **单次合并等待 + 立即停工**：将 `agent_dispatch` 返回的 `waitCommand` 通过 `run_command` 放入后台（`WaitMsBeforeAsync: 500`，`NotificationTimeoutSeconds` 对齐返回的 `waitTimeoutSec`，默认 `1800`）后**立即结束本轮、不再调用工具**，让外层主控彻底挂起（0 Token 消耗），等待后台任务退出自动唤醒：
+   - **强制挂载后台 `wait` + 立即停工（无自动唤醒）**：`agent_dispatch` 只是普通 MCP 工具调用，Antigravity **不会**在外部代理结束时自动唤醒主控（不同于内置子代理）。除非用户明确要求“后台放养”，否则**必须在结束本轮前**将返回的 `waitCommand` 通过 `run_command` 放入后台（`WaitMsBeforeAsync: 500`，`NotificationTimeoutSeconds` 对齐返回的 `waitTimeoutSec`，默认 `1800`），严禁未挂 `waitCommand` 就回复“正在等待完成”；挂好后再**立即结束本轮、不再调用工具**，让外层主控彻底挂起（0 Token 消耗），等待后台任务退出自动唤醒：
      - 单个任务：直接执行返回的 `waitCommand`（默认 `--timeout 1800`、`--max-result-chars 12000`，均可在看板「设置」中自定义或关闭字数截断；默认省略重复的 `prompt` 回显；若结果被截断可再调用 `agent_get_task(task_id)` 获取全文）
      - 多个并发任务：复用 `waitCommand` 中的二进制路径合并为单条 `<agent-bridge 可执行路径> wait --mode all <id1> <id2>`（或 `--mode any`；若 `waitCommand` 含 `--pipe`、`--timeout` 或 `--max-result-chars` 需原样保留），避免每个子任务单独唤醒主控一次
    - 严禁循环调 `agent_get_task` 或 `sleep` 轮询；看板已打开且无需切换焦点时不必重复调用 `agent_open_board`。

@@ -122,9 +122,11 @@ stage_plugin() {
   mkdir -p "${dir}/bin"
   cp -R "${REPO_ROOT}/plugin/." "${dir}/"
   rm -f "${dir}/bin/agent-bridge.exe"
-  # Rewrite mcp_config.json to point at the Unix binary (no .exe suffix).
+  # Point both entry points at the Unix binary.
   sed 's#"bin/agent-bridge\.exe"#"bin/agent-bridge"#g' \
     "${REPO_ROOT}/plugin/mcp_config.json" > "${dir}/mcp_config.json"
+  sed 's#bin\\\\agent-bridge\.exe#./bin/agent-bridge#g' \
+    "${REPO_ROOT}/plugin/hooks.json" > "${dir}/hooks.json"
   cp "${BIN_OUT}" "${dir}/bin/agent-bridge"
   chmod 0755 "${dir}/bin/agent-bridge"
 }
@@ -146,6 +148,8 @@ if [[ "${SKIP_INSTALL}" -eq 0 ]]; then
   cp -R "${REPO_ROOT}/plugin/." "${PLUGIN_DEST}/"
   sed 's#"bin/agent-bridge\.exe"#"bin/agent-bridge"#g' \
     "${REPO_ROOT}/plugin/mcp_config.json" > "${PLUGIN_DEST}/mcp_config.json"
+  sed 's#bin\\\\agent-bridge\.exe#./bin/agent-bridge#g' \
+    "${REPO_ROOT}/plugin/hooks.json" > "${PLUGIN_DEST}/hooks.json"
   rm -f "${PLUGIN_DEST}/bin/agent-bridge.exe"
 
   # Replace atomically via a fresh inode (safe for running ELF binaries on Linux and AMFI code signing on Apple Silicon).
